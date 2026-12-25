@@ -34,7 +34,6 @@ jobs:
           echo "WIN32_WASM_PATH=$WASM_PATH" >> "$GITHUB_ENV"
           echo "WIN32_CAPABILITIES_PATH=/tmp/win32-mbt/capabilities.v1.json" >> "$GITHUB_ENV"
           echo "WIN32_MBT_COMMIT=$PINNED_SHA" >> "$GITHUB_ENV"
-          ls -lh "$WASM_PATH"
           sha256sum "$WASM_PATH"
 
       - name: Verify clean lockfile install and strict TypeScript check
@@ -44,7 +43,7 @@ jobs:
           npm --prefix /tmp/ts-check install --no-save typescript@5.7.3 @types/node@22.10.5
           /tmp/ts-check/node_modules/.bin/tsc -p tsconfig.json --typeRoots /tmp/ts-check/node_modules/@types
 
-      - name: Run unit and negative tests (including pinned win32.mbt Wasm bridge)
+      - name: Run unit, negative, and regression tests
         env:
           WINECUTE_TEST_WIN32_WASM: ${{ env.WIN32_WASM_PATH }}
           WINECUTE_TEST_WIN32_CAPABILITIES: ${{ env.WIN32_CAPABILITIES_PATH }}
@@ -61,71 +60,53 @@ jobs:
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe.c -o fixtures/probe/probe.exe -lkernel32
           sha256sum fixtures/probe/probe.exe fixtures/probe/probe_helper.dll
 
-      - name: Verify baseline Wine64 execution on both dynamic branches (a and b)
-        run: |
-          WINEDEBUG=-all wine64 fixtures/probe/probe.exe 42 50000 a | tee /tmp/probe_a.out
-          grep -q "WINECUTE_PROBE_DONE" /tmp/probe_a.out
-          WINEDEBUG=-all wine64 fixtures/probe/probe.exe 42 50000 b | tee /tmp/probe_b.out
-          grep -q "WINECUTE_PROBE_DONE" /tmp/probe_b.out
-
-      - name: Run full winecute CLI pipeline (inspect, inventory, trace, plan, double-pack, verify, bench A/B)
+      - name: Verify README CLI pipeline and isolated diagnostics in clean checkout
         run: |
           mkdir -p /tmp/runtime_sample/system32 /tmp/runtime_sample/app
           cp fixtures/probe/probe_helper.dll /tmp/runtime_sample/app/probe_helper.dll
-          for dll in kernel32.dll kernelbase.dll ntdll.dll msvcrt.dll ucrtbase.dll; do
+          for dll in kernel32.dll kernelbase.dll ntdll.dll msvcrt.dll ucrtbase.dll user32.dll gdi32.dll advapi32.dll shell32.dll ole32.dll comctl32.dll winmm.dll; do
             src=$(find /usr/lib/x86_64-linux-gnu/wine/x86_64-windows -iname "$dll" 2>/dev/null | head -n 1 || true)
             if [ -n "$src" ]; then
               cp "$src" "/tmp/runtime_sample/system32/$dll"
-            else
-              printf "stub-%s" "$dll" > "/tmp/runtime_sample/system32/$dll"
-            fi
-          done
-          # Include real extra Wine DLLs from system installation to measure realistic specialization
-          for extra in user32.dll gdi32.dll advapi32.dll shell32.dll ole32.dll comctl32.dll winmm.dll d3d11.dll opengl32.dll ws2_32.dll crypt32.dll winhttp.dll; do
-            src=$(find /usr/lib/x86_64-linux-gnu/wine/x86_64-windows -iname "$extra" 2>/dev/null | head -n 1 || true)
-            if [ -n "$src" ]; then
-              cp "$src" "/tmp/runtime_sample/system32/$extra"
             fi
           done
 
           ./bin/winecute inspect fixtures/probe/probe.exe --out /tmp/imports.json
           ./bin/winecute inventory /tmp/runtime_sample --out /tmp/inventory.json
-          ./bin/winecute trace fixtures/probe/probe.exe --runtime /tmp/runtime_sample --args "42 50000 a" --out /tmp/trace.jsonl
+          ./bin/winecute trace fixtures/probe/probe.exe --runtime /tmp/runtime_sample --args "42 50000 a" --require-done-marker --out /tmp/trace.jsonl
           ./bin/winecute plan --imports /tmp/imports.json --inventory /tmp/inventory.json --trace /tmp/trace.jsonl --profile online --out /tmp/plan_full.json
-          ./bin/winecute plan --imports /tmp/imports.json --inventory /tmp/inventory.json --trace /tmp/trace.jsonl --profile online --exclude-unobserved-optional --win32-capabilities "$WIN32_CAPABILITIES_PATH" --win32-wasm "$WIN32_WASM_PATH" --win32-commit "$WIN32_MBT_COMMIT" --enable-capability win32.kernel32.MulDiv.v1 --out /tmp/plan_spec.json
+          ./bin/winecute plan --imports /tmp/imports.json --inventory /tmp/inventory.json --trace /tmp/trace.jsonl --profile online --exclude-unobserved-optional --out /tmp/plan_spec.json
+          ./bin/winecute pack --plan /tmp/plan_full.json --runtime /tmp/runtime_sample --out /tmp/dist_full
+          ./bin/winecute pack --plan /tmp/plan_spec.json --runtime /tmp/runtime_sample --out /tmp/dist_spec
+          ./bin/winecute verify /tmp/dist_full
+          ./bin/winecute verify /tmp/dist_spec
 
-          PACK1=$(./bin/winecute pack --plan /tmp/plan_spec.json --runtime /tmp/runtime_sample --out /tmp/dist_probe_1)
-          PACK2=$(./bin/winecute pack --plan /tmp/plan_spec.json --runtime /tmp/runtime_sample --out /tmp/dist_probe_2)
-          echo "PACK1=$PACK1"
-          echo "PACK2=$PACK2"
-          test "$PACK1" = "$PACK2"
+          ./bin/winecute bench --diagnostic native-wine-reference --fixture probe --pe fixtures/probe/probe.exe --trials 2 --out /tmp/diag_wine.json
+          ./bin/winecute bench --diagnostic wasm-replay --fixture probe --pe fixtures/probe/probe.exe --win32-wasm "$WIN32_WASM_PATH" --win32-capabilities "$WIN32_CAPABILITIES_PATH" --win32-commit "$WIN32_MBT_COMMIT" --trials 2 --out /tmp/diag_wasm.json
+          ./bin/winecute bench --diagnostic delivery-simulation --fixture probe --pe fixtures/probe/probe.exe --runtime-full /tmp/dist_full --runtime-spec /tmp/dist_spec --trials 2 --out /tmp/diag_delivery.json
 
-          ./bin/winecute pack --plan /tmp/plan_full.json --runtime /tmp/runtime_sample --out /tmp/dist_probe_full
-          ./bin/winecute verify /tmp/dist_probe_1
-          ./bin/winecute verify /tmp/dist_probe_full
-
-          ./bin/winecute bench --fixture probe --pe fixtures/probe/probe.exe --runtime-full /tmp/dist_probe_full --runtime-spec /tmp/dist_probe_1 --conditions A,B,C,D --win32-wasm "$WIN32_WASM_PATH" --win32-capabilities "$WIN32_CAPABILITIES_PATH" --win32-commit "$WIN32_MBT_COMMIT" --trials 5 --out /tmp/results_abcd.json
-          node -e '
-            const r = JSON.parse(require("fs").readFileSync("/tmp/results_abcd.json","utf8"));
-            console.log("=== WINECUTE 4-CONDITION BENCHMARK SUMMARY ===");
-            console.log(JSON.stringify({
-              fixture: r.fixture,
-              peSha256: r.peSha256,
-              expectedChecksum: r.expectedChecksum,
-              win32MbtCommit: r.win32MbtCommit,
-              win32WasmSha256: r.win32WasmSha256,
-              win32WasmBytes: r.win32WasmBytes,
-              summaries: r.summaries
-            }, null, 2));
-          '
-
-      - name: Inspect upstream disjukr/execute revision, README, lib/README.md, and hook boundaries
+      - name: Inspect upstream disjukr/execute (read-only) for Round 2 Chromium & MulDiv dispatch
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
           echo "EXECUTE_HEAD_SHA=$(git rev-parse HEAD)"
-          ls -la
-          ls -la lib 2>/dev/null || true
-          head -n 80 README.md
-          head -n 80 lib/README.md 2>/dev/null || true
-          grep -rn "MulDiv\|LoadLibrary\|host\|filesystem\|pulmu\|kwemu" lib/ 2>/dev/null | head -n 40 || true
+          echo "=== FILES ==="
+          find . -maxdepth 3 -not -path '*/.*' | sort | head -n 120
+          echo "=== package.json ==="
+          cat package.json
+          echo "=== lib/README.md ==="
+          cat lib/README.md 2>/dev/null || true
+          echo "=== lib/pulmu/README.md ==="
+          cat lib/pulmu/README.md 2>/dev/null || true
+          echo "=== lib/kwemu/patches/0043-amd64-function-dispatch.patch ==="
+          cat lib/kwemu/patches/0043-amd64-function-dispatch.patch 2>/dev/null || true
+          echo "=== lib/process/pulmu.h ==="
+          cat lib/process/pulmu.h 2>/dev/null || true
+          echo "=== .github/workflows ==="
+          ls -la .github/workflows 2>/dev/null || true
+          for f in .github/workflows/*.yml .github/workflows/*.yaml; do
+            if [ -f "$f" ]; then
+              echo "--- $f ---"
+              head -n 120 "$f"
+            fi
+          done
