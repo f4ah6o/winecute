@@ -1,0 +1,179 @@
+diff --git a/lib/process/core.c b/lib/process/core.c
+--- a/lib/process/core.c
++++ b/lib/process/core.c
+@@ -169,6 +169,11 @@ EXPORT("bindNativeDxgkFeaturePC") void bind_native_dxgk_feature_pc(uint64_t pc)
+     if (!native_dxgk_feature_pc) native_dxgk_feature_pc=pc;
+ }
+ 
++static uint64_t win32_mbt_muldiv_pc;
++static uint64_t win32_mbt_fixture_start;
++static uint64_t win32_mbt_fixture_end;
++__attribute__((import_module("browser"),import_name("win32MbtMulDiv")))
++extern int32_t win32_mbt_muldiv_call(int32_t a,int32_t b,int32_t c,uint32_t from_fixture);
+ __attribute__((import_module("browser"),import_name("wow64Module")))
+ extern unsigned wow64_module(unsigned op,unsigned handle,unsigned value,unsigned size);
+ __attribute__((import_module("browser"),import_name("processRequest")))
+@@ -488,6 +493,18 @@ static uint64_t stack_argument(unsigned offset) {
+         value |= (uint64_t)*translate(regs.gpr[4]+offset+i,READ) << (8*i);
+     return value;
+ }
++EXPORT("bindWin32MbtMulDivPC") void bind_win32_mbt_muldiv_pc(uint64_t pc,uint64_t fixture_start,uint64_t fixture_end) {
++    if (!pc || win32_mbt_muldiv_pc) return;
++    uint8_t *p0 = translate(pc, READ);
++    uint8_t *p1 = translate(pc + 1, READ);
++    if (!p0 || !p1) return;
++    *p0 = 0xcc;
++    *p1 = 0xc3;
++    win32_mbt_muldiv_pc = pc;
++    win32_mbt_fixture_start = fixture_start;
++    win32_mbt_fixture_end = fixture_end;
++    pulmu_code_changed();
++}
+ WINE_IMPORT("_cputs") int wine_cputs(const char *);
+ WINE_IMPORT("strchr") char *wine_strchr(const char *, int);
+ WINE_IMPORT("RtlNtStatusToDosErrorNoTeb") uint32_t wine_error(uint32_t);
+@@ -4010,6 +4027,22 @@
+     if (regs.is_compat && breakpoint_opcode==0xcc && active->wow_leaf_gate) {
+         const uint64_t cleanup=regs.rip-1-active->wow_leaf_gate;
+         if (cleanup<=20 && !(cleanup&3)) return wow64_leaf_call((unsigned)cleanup);
+     }
++    if (!regs.is_compat && breakpoint_opcode==0xcc && win32_mbt_muldiv_pc &&
++        regs.rip - 1 == win32_mbt_muldiv_pc) {
++        const uint64_t ret_addr = stack_argument(0);
++        const uint32_t from_fixture =
++            (win32_mbt_fixture_end > win32_mbt_fixture_start &&
++             ret_addr >= win32_mbt_fixture_start &&
++             ret_addr < win32_mbt_fixture_end) ? 1u : 0u;
++        const int32_t res = win32_mbt_muldiv_call(
++            (int32_t)regs.gpr[1],
++            (int32_t)regs.gpr[2],
++            (int32_t)regs.gpr[8],
++            from_fixture);
++        regs.gpr[0] = (uint64_t)(uint32_t)res;
++        regs.gpr[4] += 8;
++        regs.rip = ret_addr;
++        return 0;
++    }
+     slot = regs.rip - 1 - gates;
+     if (slot == 0) {
+         active->return_value = (uint32_t)regs.gpr[0];
+diff --git a/lib/browser/run.js b/lib/browser/run.js
+--- a/lib/browser/run.js
++++ b/lib/browser/run.js
+@@ -12,6 +12,18 @@ function isMappingLockedRPC(op) {
+ function runExecutable(module, file, write, options = {}) {
+   const PAGE = 4096;
+   let messageReply, networkReply;
++  let win32MbtMulDivFn = null;
++  const win32MbtStats = { fixtureMulDivCalls: 0, internalMulDivCalls: 0, hookBound: false };
++  let win32MbtMainStart = 0n, win32MbtMainEnd = 0n;
++  if (options.win32MbtMulDiv === true) {
++    if (!(options.win32MbtModule instanceof WebAssembly.Module))
++      throw Error('win32MbtMulDiv enabled without compiled WebAssembly.Module');
++    if (WebAssembly.Module.imports(options.win32MbtModule).length !== 0)
++      throw Error('win32MbtModule must require zero Wasm imports');
++    const win32Inst = new WebAssembly.Instance(options.win32MbtModule, {});
++    if (typeof win32Inst.exports.win32_mul_div !== 'function')
++      throw Error('win32MbtModule missing win32_mul_div export');
++    win32MbtMulDivFn = win32Inst.exports.win32_mul_div;
++  }
+   // ws2_32 uses one pointer-width-independent request on both architectures.
+   // The desktop receives only copied bytes and an isolated reply buffer.
+   function guestNetwork(action, ptr) {
+@@ -4246,6 +4258,12 @@
+       copyGuestBytes(va,pixels);
+       options.surface.present(hwnd >>> 0,pixels,overlay);
+     },
+     consoleWrite(ptr, length) { write(new Uint8Array(core.memory.buffer, Number(ptr), length)); },
++    win32MbtMulDiv(a, b, c, fromFixture) {
++      if (!win32MbtMulDivFn) throw Error('win32.mbt MulDiv Wasm not initialized');
++      if (fromFixture) win32MbtStats.fixtureMulDivCalls++;
++      else win32MbtStats.internalMulDivCalls++;
++      return win32MbtMulDivFn(a | 0, b | 0, c | 0) | 0;
++    },
+     loadLocaleNls() {
+       if (!localeDataPath) return 0n;
+       const file = readLibrary(localeDataPath);
+@@ -5038,6 +5056,7 @@
+     } finally { imageFile=null; }
+     check(va, 'Invalid or unsupported image sections');
++    if (!dll && !win32MbtMainEnd) { win32MbtMainStart = va; win32MbtMainEnd = va + BigInt(size); }
+     function span(r, len) { check(r > 0 && r+len <= size, 'Invalid image RVA'); return r; }
+     const read = (r,width) => core.gather(va,BigInt(span(r,width)),width);
+     const u32 = r => Number(read(r,4)), u16 = r => Number(read(r,2));
+@@ -5088,6 +5107,7 @@
+       // entries and a null AddressOfFunctions. No vector is read then.
+       const ft=funcs ? span(u32(exp+28),funcs*4) : 0;
+       const nativeNtdll = dll && path.split(/[\\/]/).at(-1).toLowerCase()==='ntdll.dll';
++      const win32MbtKernelbase = dll && !!win32MbtMulDivFn && path.split(/[\\/]/).at(-1).toLowerCase()==='kernelbase.dll';
+       // Only Wine's exact AMD64 stub ABI carries its private HWND selectors.
+       // In particular, a native Windows win32u.dll is not a Wine service source.
+       const win32u = dll && path.split(/[\\/]/).at(-1).toLowerCase()==='win32u.dll';
+@@ -5217,6 +5237,13 @@
+               if (label==='RtlInitNlsTables') nativeNlsInit=va+BigInt(target);
+               if (label==='RtlResetRtlTranslations') nativeNlsReset=va+BigInt(target);
+             }
+           }
++          if (win32MbtKernelbase && label==='MulDiv' && !win32MbtStats.hookBound) {
++            const target=u32(ft+ord*4);
++            if (target && target+2<=size && (target<exp || target>=exp+exportSize)) {
++              core.bindWin32MbtMulDivPC(va+BigInt(target), win32MbtMainStart, win32MbtMainEnd);
++              win32MbtStats.hookBound=true;
++            }
++          }
+         }
+       }
+       // Native ntdll can call its own NT entry directly, without a PE import.
+@@ -5956,6 +5983,7 @@
+     options.execution?.releaseCpuLease?.();
+     options.jit?.pulmu?.report(core,true);
+     pulmuProcessor?.report?.(true);
++    options.onWin32MbtStats?.(win32MbtStats);
+     if (options.wineGdiMemoryNamespace !== undefined && !options.thread)
+       core.closeWineGdiMemory();
+     if (error === stopped) return exitCode;
+diff --git a/lib/browser/process-worker.js b/lib/browser/process-worker.js
+--- a/lib/browser/process-worker.js
++++ b/lib/browser/process-worker.js
+@@ -253,6 +253,7 @@
+       },
+       keyState,
+       audio(event) { postMessage({kind:"audio",...event},event.bytes ? [event.bytes.buffer] : []); },
++      onWin32MbtStats(stats) { postMessage({kind:'win32MbtStats',...stats}); },
+       surface: {
+         sizes:new Map(), unredirected:new Set(),
+         setRedirection(hwnd,exStyle) {
+diff --git a/lib/browser/server-worker.js b/lib/browser/server-worker.js
+--- a/lib/browser/server-worker.js
++++ b/lib/browser/server-worker.js
+@@ -1542,6 +1542,7 @@
+           endpoint.workers.delete(tid);
+         }
+         if (msg.kind === 'output') postMessage(msg);
++        if (msg.kind === 'win32MbtStats') postMessage(msg);
+         if (msg.kind === 'exit') finish(endpoint, msg.code, msg.error);
+         if (msg.kind !== 'request') return;
+         const q = msg.message;
+@@ -4212,6 +4213,7 @@
+           inputSequence:endpoint.inputSequence, keyGeneration:keyGeneration.buffer, screenSize:data.screenSize, gamepadState:data.gamepadState, file:thread ? null : file, libraries:thread ? undefined : libraries, filesystemFirst:data.filesystemFirst, mailbox:caller.mailbox.buffer,drawSlot,
+           thread,userTime:worker.userTime.buffer, pulmu:!!updatePulmu,builtinKeys,tracePulmu:data.tracePulmu,
++          win32MbtMulDiv:data.win32MbtMulDiv===true,win32MbtModule:data.win32MbtModule,
+           ...(testWineGdiMemory && !thread ? {testWineGdiMemory:true,wineGdiMemoryNamespace:1} : {}),
+           suspended:worker.suspended, jitNotifications:worker.jitNotifications.buffer, imagePath:path, testGraphicsTransfer,testD3D11ReadbackFixture,testDxgiHwndFixture,runtimeD3D11,d3d11Status,runtimeD3D9,runtimeVulkan,testD3D9Fixture,testD3D9Index32Fixture,testD3D9IndexStripFixture,testD3D9ScissorFixture,testD3D9ViewportFixture,testD3D9ColorWriteFixture,testGraphicsSnapshots, testVisibleChildWindows:testVisibleChildWindows&&!thread,testUpDownFixture:!!upDownSha&&!thread,testEditTextInput:!!editSha&&!thread,testChildPositionFixture:testChildPositionFixture&&!thread,testModelessDialogFixture:!!modelessDialogSha&&!thread,
+diff --git a/lib/browser/process-group.js b/lib/browser/process-group.js
+--- a/lib/browser/process-group.js
++++ b/lib/browser/process-group.js
+@@ -3315,6 +3315,7 @@
+         pcm.stopProcess(data.pid);
+       }
+       if (data.kind === 'output') write(data.chunk);
++      if (data.kind === 'win32MbtStats') options.onWin32MbtStats?.(data);
+       if (data.kind === 'pulmuStats' || data.kind === 'pulmuCompiled' || data.kind === 'pulmuProfiled' ||
+           data.kind === 'pulmuCycle' || data.kind === 'pulmuJob' || data.kind === 'pulmuPack') {
+         data.group = pulmuGroup;
+@@ -3335,6 +3336,7 @@
+     broker.postMessage({module, serverModule:options.serverModule, files, path, screenSize, gamepadState, compositionTiming:timing.shared, canvasFilters,
+       pulmu:options.pulmu!==false,tracePulmu:typeof options.onPulmu==='function',
++      win32MbtMulDiv:options.win32MbtMulDiv===true,win32MbtModule:options.win32MbtModule,
+       dataProtectionKey:options.dataProtectionKey,
+       hostFilePicker:typeof options.filePicker==='function',

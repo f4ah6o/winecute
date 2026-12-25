@@ -7,14 +7,16 @@ jobs:
   inspect:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect run.js top and bottom
+      - uses: actions/checkout@v4
+      - name: Dry-run git apply --check for patches/execute-win32-mbt-muldiv.patch
         run: |
           mkdir -p /tmp/ex && cd /tmp/ex
           git init -q
           git remote add origin https://github.com/disjukr/execute.git
           git fetch --depth 1 origin ec784aa5e7c993f341788901a544722d76882db2
           git checkout -q FETCH_HEAD
-          echo "=== run.js 1-35 ==="
-          sed -n '1,35p' lib/browser/run.js
-          echo "=== run.js tail 35 ==="
-          tail -n 35 lib/browser/run.js
+          echo "=== pulmu_code_changed declarations ==="
+          grep -rn "pulmu_code_changed" lib/process/ || true
+          echo "=== git apply --check ==="
+          git apply --check "$GITHUB_WORKSPACE/patches/execute-win32-mbt-muldiv.patch"
+          echo "PATCH_APPLIED_CLEANLY!"
