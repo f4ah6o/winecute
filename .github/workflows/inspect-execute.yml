@@ -13,18 +13,11 @@ jobs:
           git remote add origin https://github.com/disjukr/execute.git
           git fetch --depth 1 origin ec784aa5e7c993f341788901a544722d76882db2
           git checkout -q FETCH_HEAD
-          echo "=== lib/tests/user32-dialog-template files ==="
-          ls -la lib/tests/user32-dialog-template/
-          for f in lib/tests/user32-dialog-template/*.c lib/tests/user32-dialog-template/*.mjs; do
-            echo "--- $f ---"
-            head -n 120 "$f"
-          done
-          echo "=== lib/tests/condition-mask files ==="
-          ls -la lib/tests/condition-mask/ || true
-          head -n 80 lib/tests/condition-mask/*.c lib/tests/condition-mask/*.mjs 2>/dev/null || true
-          echo "=== guest_console_write in lib/process/ ==="
-          grep -rn "guest_console_write\|consoleWrite\|STD_OUTPUT_HANDLE\|consoleAccess" lib/process/ lib/browser/ | head -n 60
-          echo "=== lib/browser/run.js fileWrite ==="
-          sed -n '1445,1485p' lib/browser/run.js
-          echo "=== lib/browser/run.js consoleAccess ==="
-          grep -rn -C 5 "consoleAccess" lib/browser/ | head -n 60
+          echo "=== fixture.c _cputs usage ==="
+          grep -n -C 5 "_cputs" lib/tests/user32-dialog-template/fixture.c | head -n 40
+          echo "=== _cputs / WriteConsole / GetStdHandle in lib/ ==="
+          grep -rn "_cputs\|WriteConsoleA\|WriteConsoleW\|GetStdHandle\|consoleWrite" lib/ | head -n 60
+          echo "=== server-worker.js consoles.interactive ==="
+          grep -rn -C 10 "interactive(" lib/browser/ | head -n 50
+          echo "=== process-group.js output & options ==="
+          grep -rn -C 5 "kind.*output\|write(" lib/browser/process-group.js lib/browser/server-worker.js | head -n 60
