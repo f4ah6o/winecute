@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  typecheck-test-and-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify clean lockfile install and strict TypeScript check
+        run: |
+          npm ci
+          mkdir -p /tmp/ts-check
+          npm --prefix /tmp/ts-check install --no-save typescript@5.7.3 @types/node@22.10.5
+          /tmp/ts-check/node_modules/.bin/tsc -p tsconfig.json --typeRoots /tmp/ts-check/node_modules/@types
+
+      - name: Run unit and negative tests
+        run: npm test
+
+      - name: Install MinGW-w64 and Wine64
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-mingw-w64-x86-64 wine64
+
+      - name: Build custom x64 probe.exe and probe_helper.dll
+        run: |
+          x86_64-w64-mingw32-gcc -O2 -shared -Wall -Wextra fixtures/probe/helper.c -o fixtures/probe/probe_helper.dll
+          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe.c -o fixtures/probe/probe.exe -lkernel32
+          sha256sum fixtures/probe/probe.exe fixtures/probe/probe_helper.dll
+
+      - name: Verify baseline Wine64 execution on both dynamic branches (a and b)
+        run: |
+          WINEDEBUG=-all wine64 fixtures/probe/probe.exe 42 50000 a | tee /tmp/probe_a.out
+          grep -q "WINECUTE_PROBE_DONE" /tmp/probe_a.out
+          WINEDEBUG=-all wine64 fixtures/probe/probe.exe 42 50000 b | tee /tmp/probe_b.out
+          grep -q "WINECUTE_PROBE_DONE" /tmp/probe_b.out
+
+      - name: Run full winecute CLI pipeline (inspect, inventory, trace, plan, double-pack, verify, bench A/B)
+        run: |
+          mkdir -p /tmp/runtime_sample/system32 /tmp/runtime_sample/app
+          cp fixtures/probe/probe_helper.dll /tmp/runtime_sample/app/probe_helper.dll
+          for dll in kernel32.dll kernelbase.dll ntdll.dll msvcrt.dll ucrtbase.dll; do
+            src=$(find /usr/lib/x86_64-linux-gnu/wine/x86_64-windows -iname "$dll" 2>/dev/null | head -n 1 || true)
+            if [ -n "$src" ]; then
+              cp "$src" "/tmp/runtime_sample/system32/$dll"
+            else
+              printf "stub-%s" "$dll" > "/tmp/runtime_sample/system32/$dll"
+            fi
+          done
+          # Include real extra Wine DLLs from system installation to measure realistic specialization
+          for extra in user32.dll gdi32.dll advapi32.dll shell32.dll ole32.dll comctl32.dll winmm.dll d3d11.dll opengl32.dll ws2_32.dll crypt32.dll winhttp.dll; do
+            src=$(find /usr/lib/x86_64-linux-gnu/wine/x86_64-windows -iname "$extra" 2>/dev/null | head -n 1 || true)
+            if [ -n "$src" ]; then
+              cp "$src" "/tmp/runtime_sample/system32/$extra"
+            fi
+          done
+
+          ./bin/winecute inspect fixtures/probe/probe.exe --out /tmp/imports.json
+          ./bin/winecute inventory /tmp/runtime_sample --out /tmp/inventory.json
+          ./bin/winecute trace fixtures/probe/probe.exe --runtime /tmp/runtime_sample --args "42 50000 a" --out /tmp/trace.jsonl
+          ./bin/winecute plan --imports /tmp/imports.json --inventory /tmp/inventory.json --trace /tmp/trace.jsonl --profile online --out /tmp/plan_full.json
+          ./bin/winecute plan --imports /tmp/imports.json --inventory /tmp/inventory.json --trace /tmp/trace.jsonl --profile online --exclude-unobserved-optional --out /tmp/plan_spec.json
+
+          PACK1=$(./bin/winecute pack --plan /tmp/plan_spec.json --runtime /tmp/runtime_sample --out /tmp/dist_probe_1)
+          PACK2=$(./bin/winecute pack --plan /tmp/plan_spec.json --runtime /tmp/runtime_sample --out /tmp/dist_probe_2)
+          echo "PACK1=$PACK1"
+          echo "PACK2=$PACK2"
+          test "$PACK1" = "$PACK2"
+
+          ./bin/winecute pack --plan /tmp/plan_full.json --runtime /tmp/runtime_sample --out /tmp/dist_probe_full
+          ./bin/winecute verify /tmp/dist_probe_1
+          ./bin/winecute verify /tmp/dist_probe_full
+
+          ./bin/winecute bench --fixture probe --pe fixtures/probe/probe.exe --runtime-full /tmp/dist_probe_full --runtime-spec /tmp/dist_probe_1 --trials 5 --out /tmp/results.json
+          cat /tmp/results.json | head -n 60
+
+      - name: Inspect upstream disjukr/execute revision, README, lib/README.md, and hook boundaries
+        run: |
+          git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
+          cd /tmp/disjukr-execute
+          echo "EXECUTE_HEAD_SHA=$(git rev-parse HEAD)"
+          ls -la
+          ls -la lib 2>/dev/null || true
+          head -n 80 README.md
+          head -n 80 lib/README.md 2>/dev/null || true
+          grep -rn "MulDiv\|LoadLibrary\|host\|filesystem\|pulmu\|kwemu" lib/ 2>/dev/null | head -n 40 || true
