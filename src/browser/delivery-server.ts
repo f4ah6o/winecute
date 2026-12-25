@@ -1,0 +1,798 @@
+import { createServer } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { sha256Bytes } from "../inventory/inventory.ts";
+import { verifyPackedDir } from "../verify/verifier.ts";
+import type { PackManifestV1 } from "../pack/packer.ts";
+
+export type DeliveryMode = "full" | "specialized";
+
+export interface HttpTransferRecord {
+  method: string;
+  url: string;
+  status: number;
+  bytesSent: number;
+  contentType: string;
+  policy: string;
+  timestampMs: number;
+}
+
+export interface AssetProvenanceRecord {
+  url: string;
+  sourceKind: "execute_root_harness" | "guest_pe" | "guest_app_dll" | "winecute_pack_manifest" | "full_baseline";
+  sha256: string;
+  bytes: number;
+}
+
+export interface DeliveryServerOptions {
+  mode: DeliveryMode;
+  executeOutDir: string;
+  probeExePath: string;
+  probeHelperDllPath: string;
+  probeBranchBDllPath?: string;
+  specializedDistDir?: string;
+  cacheControl?: string;
+  /**
+   * Guest input parameters written to C:\winecute_input.txt inside the guest FS.
+   */
+  trialInput?: {
+    trialId: string;
+    seed: number;
+    iterations: number;
+    branch: "a" | "b";
+  };
+  /**
+   * Negative-test fault injections:
+   * - omitAssets: HTTP server returns 404 for these URLs/basenames (tests delivery failure).
+   * - omitFromGuestFs: browser skips placing these DLLs into guest FS (tests guest LoadLibrary failure).
+   * - corruptAsset: flips first byte on HTTP 200 response (tests SHA-256 verification).
+   * - corruptManifest: serves invalid JSON on HTTP 200 for /manifest.v1.json.
+   */
+  omitAssets?: string[];
+  omitFromGuestFs?: string[];
+  corruptAsset?: string;
+  corruptManifest?: boolean;
+  skipStartupVerify?: boolean;
+  /**
+   * Optional win32.mbt Wasm artifact path and toggle (default OFF).
+   */
+  win32WasmPath?: string;
+  enableWin32MbtMulDiv?: boolean;
+  win32MbtMulDivFaultDelta?: number;
+}
+
+export interface RunningDeliveryServer {
+  port: number;
+  baseUrl: string;
+  close: () => Promise<void>;
+  setTrialInput: (input: { trialId: string; seed: number; iterations: number; branch: "a" | "b" }) => void;
+  getTransferLog: () => HttpTransferRecord[];
+  resetTransferLog: () => void;
+  getProvenance: () => AssetProvenanceRecord[];
+  summarizeTransfer: () => {
+    requests: number;
+    okCount: number;
+    notFoundCount: number;
+    bytesSent: number;
+    filesServed: string[];
+    filesNotFound: string[];
+    fallbackToFullCount: number;
+  };
+}
+
+const CORE_ROOT_SCRIPTS = new Set([
+  "process-group.js",
+  "network-host.js",
+  "openal.js",
+  "stream-stretch.js",
+]);
+
+function contentTypeFor(filePath: string): string {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".html")) return "text/html; charset=utf-8";
+  if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "text/javascript; charset=utf-8";
+  if (lower.endsWith(".wasm")) return "application/wasm";
+  if (lower.endsWith(".json")) return "application/json; charset=utf-8";
+  if (lower.endsWith(".dll") || lower.endsWith(".drv") || lower.endsWith(".exe")) {
+    return "application/octet-stream";
+  }
+  return "application/octet-stream";
+}
+
+function buildBrowserHtml(): string {
+  return `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>winecute Chromium Execute Harness</title>
+</head>
+<body>
+  <pre id="status">Running</pre>
+  <script type="module">
+    import { runProcessGroup } from "/process-group.js";
+
+    const statusEl = document.getElementById("status");
+    const navStart = performance.now();
+    const decoder = new TextDecoder();
+    const encoder = new TextEncoder();
+    let stdout = "";
+    let firstResponseMs = null;
+    let deliveryPrepMs = null;
+    let workerErrors = [];
+
+    window.addEventListener("error", (ev) => {
+      workerErrors.push("window.error:" + String(ev.message || ev.error || "unknown"));
+    });
+    window.addEventListener("unhandledrejection", (ev) => {
+      workerErrors.push("unhandledrejection:" + String(ev.reason || "unknown"));
+    });
+
+    class HarnessFailure extends Error {
+      constructor(phase, errorCode, targetUrl, httpStatus, message) {
+        super(message);
+        this.phase = phase;
+        this.errorCode = errorCode;
+        this.targetUrl = targetUrl;
+        this.httpStatus = httpStatus;
+      }
+    }
+
+    async function sha256Hex(arrayBuffer) {
+      const digest = await crypto.subtle.digest("SHA-256", arrayBuffer);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    }
+
+    async function fetchStrict(url, phase, expectedSha256) {
+      const res = await fetch(url);
+      if (!res.ok) {
+        throw new HarnessFailure(
+          phase,
+          "HTTP_" + res.status,
+          url,
+          res.status,
+          "HTTP " + res.status + " fetching " + url,
+        );
+      }
+      const buf = await res.arrayBuffer();
+      if (expectedSha256) {
+        const actual = await sha256Hex(buf);
+        if (actual !== expectedSha256) {
+          throw new HarnessFailure(
+            "hash_verify",
+            "HASH_MISMATCH",
+            url,
+            res.status,
+            "SHA-256 mismatch for " + url + ": expected=" + expectedSha256 + " actual=" + actual,
+          );
+        }
+      }
+      return new Uint8Array(buf);
+    }
+
+    async function run() {
+      const cfgRes = await fetch("/run-config.json");
+      if (!cfgRes.ok) {
+        throw new HarnessFailure("config_fetch", "HTTP_" + cfgRes.status, "/run-config.json", cfgRes.status, "Config fetch failed");
+      }
+      const cfg = await cfgRes.json();
+      const omitFs = new Set((cfg.omitFromGuestFs || []).map((s) => s.toLowerCase()));
+      const trialId = cfg.trialInput?.trialId || "default";
+      const startMarkerRegex = new RegExp("WINECUTE_PROBE_START TRIAL_ID=" + trialId.replace(/[.*+?^$()|[\\]\\\\]/g, "\\\\$&") + "\\\\b");
+
+      const expectedHashes = new Map();
+      let eagerDlls = [];
+
+      if (cfg.mode === "specialized") {
+        const manifestRes = await fetch("/manifest.v1.json");
+        if (!manifestRes.ok) {
+          throw new HarnessFailure(
+            "manifest_fetch",
+            "HTTP_" + manifestRes.status,
+            "/manifest.v1.json",
+            manifestRes.status,
+            "Manifest fetch failed",
+          );
+        }
+        const manifestText = await manifestRes.text();
+        let manifest;
+        try {
+          manifest = JSON.parse(manifestText);
+        } catch (err) {
+          throw new HarnessFailure(
+            "manifest_parse",
+            "INVALID_MANIFEST_JSON",
+            "/manifest.v1.json",
+            manifestRes.status,
+            "Manifest JSON parse error: " + String(err),
+          );
+        }
+        if (!manifest || manifest.schemaVersion !== 1 || !Array.isArray(manifest.files)) {
+          throw new HarnessFailure(
+            "manifest_parse",
+            "INVALID_MANIFEST_SCHEMA",
+            "/manifest.v1.json",
+            manifestRes.status,
+            "Manifest schema invalid",
+          );
+        }
+        for (const f of manifest.files) {
+          if (typeof f.relativePath !== "string" || typeof f.sha256 !== "string") {
+            throw new HarnessFailure(
+              "manifest_parse",
+              "INVALID_MANIFEST_ENTRY",
+              "/manifest.v1.json",
+              manifestRes.status,
+              "Manifest entry invalid",
+            );
+          }
+          expectedHashes.set(f.relativePath, f.sha256);
+          const lower = f.relativePath.toLowerCase();
+          if (f.loadPhase === "eager" && (lower.endsWith(".dll") || lower.endsWith(".drv"))) {
+            eagerDlls.push(f.relativePath);
+          }
+        }
+      } else {
+        // Exact upstream disjukr/execute lib/browser/amd64-libraries.js eager preload list
+        // (compiled into server-worker.js at build time, not served as a standalone file).
+        eagerDlls = [
+          "kernelbase.dll", "user32.dll", "gdi32.dll", "dwmapi.dll", "shell32.dll", "dcomp.dll",
+          "comctl32.dll", "comdlg32.dll", "propsys.dll", "combase.dll", "ole32.dll", "dxgi.dll",
+          "d3d9.dll", "rpcrt4.dll", "shlwapi.dll", "ucrtbase.dll", "crypt32.dll", "cryptsp.dll", "oleaut32.dll",
+          "uiautomationcore.dll", "sechost.dll", "shcore.dll", "version.dll", "urlmon.dll", "iertutil.dll", "bcrypt.dll",
+          "gdiplus.dll", "winspool.drv", "uxtheme.dll", "elscore.dll", "dwrite.dll", "bcp47langs.dll",
+          "powrprof.dll", "wintypes.dll", "imm32.dll", "cfgmgr32.dll", "userenv.dll", "profapi.dll", "winmm.dll", "msctf.dll",
+        ];
+      }
+
+      const verifyHashes = Boolean(cfg.verifyHashes);
+      const processWasmSha = verifyHashes ? expectedHashes.get("process.wasm") : undefined;
+
+      const fetchPromises = [
+        fetchStrict("/assets/process.wasm", "asset_fetch", processWasmSha),
+        fetchStrict("/probe.exe", "asset_fetch", cfg.probeExeSha256),
+        omitFs.has("probe_helper.dll")
+          ? Promise.resolve(null)
+          : fetchStrict("/probe_helper.dll", "asset_fetch", cfg.probeHelperSha256),
+        cfg.hasBranchBDll && !omitFs.has("probe_branch_b.dll")
+          ? fetchStrict("/probe_branch_b.dll", "asset_fetch", cfg.probeBranchBSha256)
+          : Promise.resolve(null),
+      ];
+
+      const dllPromises = eagerDlls.map(async (relPath) => {
+        const sha = verifyHashes ? expectedHashes.get(relPath) : undefined;
+        const bytes = await fetchStrict("/assets/" + relPath, "asset_fetch", sha);
+        const baseName = relPath.split("/").pop();
+        return [baseName, bytes];
+      });
+
+      const [coreAssets, dllEntries] = await Promise.all([
+        Promise.all(fetchPromises),
+        Promise.all(dllPromises),
+      ]);
+      const [processWasmBytes, probeBytes, helperBytes, branchBBytes] = coreAssets;
+
+      let coreModule;
+      try {
+        coreModule = await WebAssembly.compile(processWasmBytes);
+      } catch (err) {
+        throw new HarnessFailure("wasm_compile", "WASM_COMPILE_ERROR", "/assets/process.wasm", 200, String(err));
+      }
+
+      const files = Object.create(null);
+      files["C:\\\\probe.exe"] = probeBytes;
+      if (helperBytes) {
+        files["C:\\\\probe_helper.dll"] = helperBytes;
+      }
+      if (branchBBytes) {
+        files["C:\\\\probe_branch_b.dll"] = branchBBytes;
+      }
+      if (cfg.trialInput) {
+        const inputText =
+          cfg.trialInput.trialId + " " +
+          String(cfg.trialInput.seed) + " " +
+          String(cfg.trialInput.iterations) + " " +
+          cfg.trialInput.branch + "\\n";
+        files["C:\\\\winecute_input.txt"] = encoder.encode(inputText);
+      }
+      for (const [name, bytes] of dllEntries) {
+        files[name] = bytes;
+      }
+
+      const runOptions = {
+        baseURL: new URL("/assets/", document.baseURI),
+      };
+      if (cfg.enableWin32MbtMulDiv) {
+        runOptions.win32MbtMulDiv = true;
+        runOptions.win32MbtWasmUrl = new URL("/win32_mbt.wasm", document.baseURI).href;
+        if (typeof cfg.win32MbtMulDivFaultDelta === "number" && cfg.win32MbtMulDivFaultDelta !== 0) {
+          runOptions.win32MbtMulDivFaultDelta = cfg.win32MbtMulDivFaultDelta;
+        }
+      }
+
+      const guestStart = performance.now();
+      deliveryPrepMs = guestStart - navStart;
+
+      const exitCode = await runProcessGroup(
+        coreModule,
+        files,
+        "C:\\\\probe.exe",
+        (chunk) => {
+          const text = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+          stdout += text;
+          // Chunk-safe detection of guest start marker with matching trialId
+          if (firstResponseMs === null && startMarkerRegex.test(stdout)) {
+            firstResponseMs = performance.now() - navStart;
+          }
+        },
+        runOptions,
+      );
+      const guestEnd = performance.now();
+
+      let failure = null;
+      if (exitCode !== 0) {
+        let errorCode = "GUEST_NON_ZERO_EXIT_" + exitCode;
+        if (stdout.includes("ERROR: failed to load probe_branch_b.dll")) {
+          errorCode = "GUEST_LOADLIBRARY_FAILED";
+        } else if (stdout.includes("ERROR: failed to load probe_helper.dll")) {
+          errorCode = "GUEST_LOADLIBRARY_FAILED";
+        }
+        failure = {
+          phase: "guest_exec",
+          errorCode,
+          targetUrl: null,
+          httpStatus: null,
+          message: "Guest exited with code " + exitCode,
+        };
+      }
+
+      const result = {
+        ok: exitCode === 0 && workerErrors.length === 0,
+        exitCode,
+        failure,
+        workerErrors,
+        stdout,
+        deliveryPrepMs,
+        firstResponseMs,
+        guestDurationMs: guestEnd - guestStart,
+        totalPageMs: guestEnd - navStart,
+        eagerDllCount: eagerDlls.length,
+        eagerDlls,
+        muldivWasmCalls:
+          typeof globalThis.__WINECUTE_MULDIV_WASM_CALLS__ === "number"
+            ? globalThis.__WINECUTE_MULDIV_WASM_CALLS__
+            : 0,
+      };
+      window.__WINECUTE_RESULT__ = result;
+      statusEl.textContent = JSON.stringify({ ok: result.ok, exitCode, firstResponseMs });
+    }
+
+    run().catch((err) => {
+      const now = performance.now();
+      const failure =
+        err && typeof err === "object" && "phase" in err
+          ? {
+              phase: err.phase,
+              errorCode: err.errorCode,
+              targetUrl: err.targetUrl ?? null,
+              httpStatus: err.httpStatus ?? null,
+              message: String(err.message || err),
+            }
+          : {
+              phase: "guest_exec",
+              errorCode: "UNCAUGHT_HARNESS_ERROR",
+              targetUrl: null,
+              httpStatus: null,
+              message: String(err && err.stack ? err.stack : err),
+            };
+      const result = {
+        ok: false,
+        exitCode: -1,
+        failure,
+        workerErrors,
+        stdout,
+        deliveryPrepMs,
+        firstResponseMs,
+        guestDurationMs: null,
+        totalPageMs: now - navStart,
+        eagerDllCount: 0,
+        eagerDlls: [],
+        muldivWasmCalls: 0,
+      };
+      window.__WINECUTE_RESULT__ = result;
+      statusEl.textContent = JSON.stringify({ ok: false, failure });
+    });
+  </script>
+</body>
+</html>
+`;
+}
+
+export async function startDeliveryServer(
+  options: DeliveryServerOptions,
+): Promise<RunningDeliveryServer> {
+  const executeOutAbs = path.resolve(options.executeOutDir);
+  const assetsRootAbs = path.join(executeOutAbs, "assets");
+  const probeExeBytes = readFileSync(path.resolve(options.probeExePath));
+  const probeHelperBytes = readFileSync(path.resolve(options.probeHelperDllPath));
+  const probeBranchBBytes = options.probeBranchBDllPath
+    ? readFileSync(path.resolve(options.probeBranchBDllPath))
+    : null;
+  const win32WasmBytes = options.win32WasmPath
+    ? readFileSync(path.resolve(options.win32WasmPath))
+    : null;
+
+  const probeExeSha256 = sha256Bytes(probeExeBytes);
+  const probeHelperSha256 = sha256Bytes(probeHelperBytes);
+  const probeBranchBSha256 = probeBranchBBytes ? sha256Bytes(probeBranchBBytes) : undefined;
+
+  let currentTrialInput = options.trialInput ?? {
+    trialId: "default",
+    seed: 42,
+    iterations: 100000,
+    branch: "a" as const,
+  };
+
+  const omitSet = new Set((options.omitAssets ?? []).map((s) => s.toLowerCase()));
+  const corruptLower = options.corruptAsset?.toLowerCase() ?? null;
+  const cacheControl = options.cacheControl ?? "no-store";
+
+  let manifestRaw = "";
+  let allowedSpecializedAssets: Map<string, string> | null = null;
+  const provenance: AssetProvenanceRecord[] = [
+    { url: "/probe.exe", sourceKind: "guest_pe", sha256: probeExeSha256, bytes: probeExeBytes.byteLength },
+    {
+      url: "/probe_helper.dll",
+      sourceKind: "guest_app_dll",
+      sha256: probeHelperSha256,
+      bytes: probeHelperBytes.byteLength,
+    },
+  ];
+  if (probeBranchBBytes && probeBranchBSha256) {
+    provenance.push({
+      url: "/probe_branch_b.dll",
+      sourceKind: "guest_app_dll",
+      sha256: probeBranchBSha256,
+      bytes: probeBranchBBytes.byteLength,
+    });
+  }
+
+  for (const scriptName of CORE_ROOT_SCRIPTS) {
+    const p = path.resolve(executeOutAbs, scriptName);
+    if (existsSync(p)) {
+      const b = readFileSync(p);
+      provenance.push({
+        url: `/${scriptName}`,
+        sourceKind: "execute_root_harness",
+        sha256: sha256Bytes(b),
+        bytes: b.byteLength,
+      });
+    }
+  }
+
+  if (options.mode === "specialized") {
+    if (!options.specializedDistDir) {
+      throw new Error("specializedDistDir is required when mode === 'specialized'");
+    }
+    const distAbs = path.resolve(options.specializedDistDir);
+    if (!options.skipStartupVerify) {
+      const v = verifyPackedDir(distAbs);
+      if (!v.ok) {
+        throw new Error(
+          `Refusing to serve invalid specialized dist (${distAbs}): ${v.errors.map((e) => `${e.code}:${e.message}`).join("; ")}`,
+        );
+      }
+    }
+    const manifestPath = path.join(distAbs, "manifest.v1.json");
+    manifestRaw = readFileSync(manifestPath, "utf8");
+    const manifest = JSON.parse(manifestRaw) as PackManifestV1;
+    allowedSpecializedAssets = new Map();
+    for (const f of manifest.files) {
+      const fullPath = path.resolve(distAbs, "files", f.relativePath);
+      allowedSpecializedAssets.set(f.relativePath.toLowerCase(), fullPath);
+      provenance.push({
+        url: `/assets/${f.relativePath}`,
+        sourceKind: "winecute_pack_manifest",
+        sha256: f.sha256,
+        bytes: f.size,
+      });
+    }
+  }
+
+  const browserHtml = Buffer.from(buildBrowserHtml(), "utf8");
+  const transferLog: HttpTransferRecord[] = [];
+  const startTime = Date.now();
+
+  const sendResponse = (
+    req: IncomingMessage,
+    res: ServerResponse,
+    status: number,
+    contentType: string,
+    body: Buffer,
+    policy: string,
+    extraHeaders?: Record<string, string>,
+  ): void => {
+    const urlPath = req.url ?? "/";
+    res.writeHead(status, {
+      "Content-Type": contentType,
+      "Content-Length": String(body.byteLength),
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "Cross-Origin-Embedder-Policy": "require-corp",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "Cache-Control": status === 200 ? cacheControl : "no-store",
+      "X-Winecute-Policy": policy,
+      ...extraHeaders,
+    });
+    res.end(body);
+    transferLog.push({
+      method: req.method ?? "GET",
+      url: urlPath,
+      status,
+      bytesSent: body.byteLength,
+      contentType,
+      policy,
+      timestampMs: Date.now() - startTime,
+    });
+  };
+
+  const maybeCorrupt = (name: string, buf: Buffer): Buffer => {
+    if (
+      corruptLower &&
+      (name.toLowerCase() === corruptLower || name.toLowerCase().endsWith("/" + corruptLower))
+    ) {
+      const copy = Buffer.from(buf);
+      if (copy.byteLength > 0) {
+        copy[0] = (copy[0]! ^ 0xff) & 0xff;
+      }
+      return copy;
+    }
+    return buf;
+  };
+
+  const server: Server = createServer((req, res) => {
+    const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    const pathname = decodeURIComponent(parsedUrl.pathname);
+
+    if (pathname === "/" || pathname === "/index.html") {
+      sendResponse(req, res, 200, "text/html; charset=utf-8", browserHtml, "harness");
+      return;
+    }
+
+    if (pathname === "/run-config.json") {
+      const payload = Buffer.from(
+        JSON.stringify({
+          mode: options.mode,
+          verifyHashes: options.mode === "specialized",
+          trialInput: currentTrialInput,
+          omitFromGuestFs: options.omitFromGuestFs ?? [],
+          probeExeSha256,
+          probeHelperSha256,
+          hasBranchBDll: Boolean(probeBranchBBytes),
+          probeBranchBSha256,
+          enableWin32MbtMulDiv: Boolean(options.enableWin32MbtMulDiv),
+          win32MbtMulDivFaultDelta: options.win32MbtMulDivFaultDelta ?? 0,
+        }),
+        "utf8",
+      );
+      sendResponse(req, res, 200, "application/json; charset=utf-8", payload, "config", {
+        "Cache-Control": "no-store",
+      });
+      return;
+    }
+
+    if (pathname === "/manifest.v1.json") {
+      if (options.mode !== "specialized") {
+        sendResponse(
+          req,
+          res,
+          404,
+          "text/plain; charset=utf-8",
+          Buffer.from("Not in specialized mode"),
+          "not-applicable",
+        );
+        return;
+      }
+      const body = options.corruptManifest
+        ? Buffer.from("{CORRUPT_MANIFEST_JSON", "utf8")
+        : Buffer.from(manifestRaw, "utf8");
+      sendResponse(req, res, 200, "application/json; charset=utf-8", body, "manifest");
+      return;
+    }
+
+    if (pathname === "/probe.exe") {
+      if (omitSet.has("probe.exe")) {
+        sendResponse(req, res, 404, "text/plain; charset=utf-8", Buffer.from("Omitted probe.exe"), "omitted-404");
+        return;
+      }
+      sendResponse(req, res, 200, "application/octet-stream", maybeCorrupt("probe.exe", probeExeBytes), "guest-pe");
+      return;
+    }
+
+    if (pathname === "/probe_helper.dll") {
+      if (omitSet.has("probe_helper.dll")) {
+        sendResponse(
+          req,
+          res,
+          404,
+          "text/plain; charset=utf-8",
+          Buffer.from("Omitted probe_helper.dll"),
+          "omitted-404",
+        );
+        return;
+      }
+      sendResponse(
+        req,
+        res,
+        200,
+        "application/octet-stream",
+        maybeCorrupt("probe_helper.dll", probeHelperBytes),
+        "guest-dll",
+      );
+      return;
+    }
+
+    if (pathname === "/probe_branch_b.dll") {
+      if (!probeBranchBBytes || omitSet.has("probe_branch_b.dll")) {
+        sendResponse(
+          req,
+          res,
+          404,
+          "text/plain; charset=utf-8",
+          Buffer.from("Omitted probe_branch_b.dll"),
+          "omitted-404",
+        );
+        return;
+      }
+      sendResponse(
+        req,
+        res,
+        200,
+        "application/octet-stream",
+        maybeCorrupt("probe_branch_b.dll", probeBranchBBytes),
+        "guest-dll",
+      );
+      return;
+    }
+
+    if (pathname === "/win32_mbt.wasm") {
+      if (!win32WasmBytes || omitSet.has("win32_mbt.wasm")) {
+        sendResponse(
+          req,
+          res,
+          404,
+          "text/plain; charset=utf-8",
+          Buffer.from("win32_mbt.wasm unavailable"),
+          "excluded-404",
+        );
+        return;
+      }
+      sendResponse(
+        req,
+        res,
+        200,
+        "application/wasm",
+        maybeCorrupt("win32_mbt.wasm", win32WasmBytes),
+        "win32-mbt-wasm",
+      );
+      return;
+    }
+
+    // Core browser runner scripts in executeOutDir root (process-group.js, etc.)
+    const rootName = pathname.startsWith("/") ? pathname.slice(1) : pathname;
+    if (CORE_ROOT_SCRIPTS.has(rootName)) {
+      const fullPath = path.resolve(executeOutAbs, rootName);
+      if (fullPath.startsWith(executeOutAbs + path.sep) && existsSync(fullPath)) {
+        const body = readFileSync(fullPath);
+        sendResponse(req, res, 200, contentTypeFor(rootName), body, "execute-root-script");
+        return;
+      }
+    }
+
+    // Runtime assets under /assets/*
+    if (pathname.startsWith("/assets/")) {
+      const relAsset = pathname.slice("/assets/".length);
+      if (relAsset.includes("..") || relAsset.includes("\\") || relAsset.length === 0) {
+        sendResponse(req, res, 400, "text/plain; charset=utf-8", Buffer.from("Invalid asset path"), "invalid-path");
+        return;
+      }
+      const lowerRel = relAsset.toLowerCase();
+      const baseName = lowerRel.split("/").pop() ?? lowerRel;
+      if (omitSet.has(lowerRel) || omitSet.has(baseName)) {
+        sendResponse(req, res, 404, "text/plain; charset=utf-8", Buffer.from(`Omitted: ${relAsset}`), "omitted-404");
+        return;
+      }
+
+      if (options.mode === "specialized") {
+        // STRICT: NEVER fall back to executeOutDir! Serve ONLY from packed manifest files.
+        const packedPath = allowedSpecializedAssets?.get(lowerRel);
+        if (!packedPath || !existsSync(packedPath)) {
+          sendResponse(
+            req,
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            Buffer.from(`Excluded by winecute manifest: ${relAsset}`),
+            "excluded-404",
+          );
+          return;
+        }
+        const rawBody = readFileSync(packedPath);
+        const body = maybeCorrupt(relAsset, rawBody);
+        sendResponse(req, res, 200, contentTypeFor(relAsset), body, "specialized-manifest", {
+          "X-Winecute-Sha256": sha256Bytes(rawBody),
+        });
+        return;
+      }
+
+      // Condition A (unmodified upstream Execute full baseline assets)
+      const fullPath = path.resolve(assetsRootAbs, relAsset);
+      if (!fullPath.startsWith(assetsRootAbs + path.sep) || !existsSync(fullPath)) {
+        sendResponse(req, res, 404, "text/plain; charset=utf-8", Buffer.from(`Not found: ${relAsset}`), "not-found-404");
+        return;
+      }
+      const body = maybeCorrupt(relAsset, readFileSync(fullPath));
+      sendResponse(req, res, 200, contentTypeFor(relAsset), body, "full-baseline");
+      return;
+    }
+
+    sendResponse(req, res, 404, "text/plain; charset=utf-8", Buffer.from("Not found"), "not-found-404");
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.removeListener("error", reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  if (!addr || typeof addr === "string") {
+    throw new Error("Failed to bind HTTP delivery server port");
+  }
+
+  return {
+    port: addr.port,
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      }),
+    setTrialInput: (input) => {
+      currentTrialInput = input;
+    },
+    getTransferLog: () => [...transferLog],
+    resetTransferLog: () => {
+      transferLog.length = 0;
+    },
+    getProvenance: () => [...provenance],
+    summarizeTransfer: () => {
+      let okCount = 0;
+      let notFoundCount = 0;
+      let bytesSent = 0;
+      const filesServed: string[] = [];
+      const filesNotFound: string[] = [];
+      for (const r of transferLog) {
+        if (r.status === 200) {
+          okCount++;
+          bytesSent += r.bytesSent;
+          filesServed.push(r.url);
+        } else if (r.status === 404) {
+          notFoundCount++;
+          filesNotFound.push(r.url);
+        }
+      }
+      return {
+        requests: transferLog.length,
+        okCount,
+        notFoundCount,
+        bytesSent,
+        filesServed,
+        filesNotFound,
+        fallbackToFullCount: 0,
+      };
+    },
+  };
+}
