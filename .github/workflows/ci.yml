@@ -6,15 +6,15 @@ jobs:
   inspect-muldiv-dispatch:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect Pulmu AOT lookup and core.c exports/breakpoint
+      - name: Inspect runProcessGroup files map, launch.ts, and core.c guest_write
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "=== PULMU AOT LOOKUP ==="
-          grep -n -A 35 "function createPulmuAot" lib/pulmu/*.js 2>/dev/null || true
-          echo "=== CORE.C CPU_BREAKPOINT ==="
-          sed -n '4000,4045p' lib/process/core.c
-          echo "=== CORE.C EXPORT EXAMPLES ==="
-          grep -n "export_name\|import_name" lib/process/core.c | head -n 30
-          echo "=== CORE.C GUEST_CAN_ACCESS ==="
-          grep -n -C 5 "guest_can_access\|guest_write(" lib/process/core.c | head -n 30
+          echo "=== Missing root executable in process-group.js ==="
+          grep -n -C 15 "Missing root executable" lib/browser/process-group.js || true
+          echo "=== runProcessGroup signature ==="
+          grep -n -A 25 "export async function runProcessGroup" lib/browser/process-group.js || true
+          echo "=== amd64Libraries in repo ==="
+          grep -rn "amd64Libraries\|amd64-libraries" lib/ src/ 2>/dev/null | head -n 30 || true
+          echo "=== guest_write definition in core.c ==="
+          grep -n -A 20 "void guest_write(" lib/process/core.c lib/process/memory.c 2>/dev/null | head -n 40 || true
