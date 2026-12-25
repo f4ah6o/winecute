@@ -92,7 +92,8 @@ export function classifyRuntimeAsset(relPath: string): {
     base === "kernelbase.dll" ||
     base === "wineboot.exe" ||
     base === "wineserver" ||
-    lower.endsWith(".nls")
+    lower.endsWith(".nls") ||
+    (base.startsWith("pulmu-") && lower.endsWith(".bin"))
   ) {
     return { category: "boot_essential", individuallyStrippable: false };
   }

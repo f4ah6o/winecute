@@ -1,3 +1,4 @@
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -5,6 +6,25 @@
 #include <windows.h>
 
 typedef int32_t(__cdecl *helper_fn_t)(int32_t, int32_t);
+
+static void emit_out(const char *fmt, ...) {
+  char buf[512];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (n <= 0) return;
+  DWORD len = (DWORD)((size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1);
+  HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+  if (hOut != NULL && hOut != INVALID_HANDLE_VALUE) {
+    DWORD written = 0;
+    if (WriteFile(hOut, buf, len, &written, NULL) && written > 0) {
+      return;
+    }
+  }
+  fwrite(buf, 1, len, stdout);
+  fflush(stdout);
+}
 
 static uint32_t fnv1a_u32(uint32_t h, uint32_t v) {
   h ^= (v & 0xffU);
@@ -60,9 +80,8 @@ int main(int argc, char **argv) {
   }
 
   /* Emit guest start marker immediately for chunk-safe firstResponseMs measurement */
-  printf("WINECUTE_PROBE_START TRIAL_ID=%s SEED=%d ITERATIONS=%d BRANCH=%s\n",
-         trial_id, seed, iterations, branch);
-  fflush(stdout);
+  emit_out("WINECUTE_PROBE_START TRIAL_ID=%s SEED=%d ITERATIONS=%d BRANCH=%s\n",
+           trial_id, seed, iterations, branch);
 
   uint32_t checksum = 2166136261U;
   int32_t acc = seed;
@@ -79,28 +98,22 @@ int main(int argc, char **argv) {
     checksum = fnv1a_u32(checksum, (uint32_t)r);
     acc = r ^ i;
   }
-  printf("API_CALL kernel32.dll!MulDiv count=%d\n", iterations);
+  emit_out("API_CALL kernel32.dll!MulDiv count=%d\n", iterations);
 
   /* Common dynamic DLL load exercised on both branches */
   const char *symbolName = (strcmp(branch, "b") == 0) ? "helper_alt" : "helper_mix";
   HMODULE hHelper = LoadLibraryA("probe_helper.dll");
   if (!hHelper) {
     unsigned long err = (unsigned long)GetLastError();
-    printf("ERROR: failed to load probe_helper.dll (err=%lu)\n", err);
-    fprintf(stderr, "ERROR: failed to load probe_helper.dll (err=%lu)\n", err);
-    fflush(stdout);
-    fflush(stderr);
+    emit_out("ERROR: failed to load probe_helper.dll (err=%lu)\n", err);
     return 2;
   }
-  printf("DYNAMIC_LOAD probe_helper.dll\n");
+  emit_out("DYNAMIC_LOAD probe_helper.dll\n");
 
   helper_fn_t fn = (helper_fn_t)GetProcAddress(hHelper, symbolName);
   if (!fn) {
-    printf("ERROR: failed to resolve %s\n", symbolName);
-    fprintf(stderr, "ERROR: failed to resolve %s\n", symbolName);
+    emit_out("ERROR: failed to resolve %s\n", symbolName);
     FreeLibrary(hHelper);
-    fflush(stdout);
-    fflush(stderr);
     return 3;
   }
   int32_t mixed = fn(acc, seed);
@@ -112,20 +125,14 @@ int main(int argc, char **argv) {
     HMODULE hBranchB = LoadLibraryA("probe_branch_b.dll");
     if (!hBranchB) {
       unsigned long err = (unsigned long)GetLastError();
-      printf("ERROR: failed to load probe_branch_b.dll (err=%lu)\n", err);
-      fprintf(stderr, "ERROR: failed to load probe_branch_b.dll (err=%lu)\n", err);
-      fflush(stdout);
-      fflush(stderr);
+      emit_out("ERROR: failed to load probe_branch_b.dll (err=%lu)\n", err);
       return 6;
     }
-    printf("DYNAMIC_LOAD probe_branch_b.dll\n");
+    emit_out("DYNAMIC_LOAD probe_branch_b.dll\n");
     helper_fn_t bfn = (helper_fn_t)GetProcAddress(hBranchB, "branch_b_compute");
     if (!bfn) {
-      printf("ERROR: failed to resolve branch_b_compute\n");
-      fprintf(stderr, "ERROR: failed to resolve branch_b_compute\n");
+      emit_out("ERROR: failed to resolve branch_b_compute\n");
       FreeLibrary(hBranchB);
-      fflush(stdout);
-      fflush(stderr);
       return 7;
     }
     int32_t bval = bfn(mixed, seed);
@@ -136,27 +143,20 @@ int main(int argc, char **argv) {
   /* Negative dynamic load path: nonexistent optional existence-probe DLL must return NULL cleanly */
   HMODULE hMissing = LoadLibraryA("nonexistent_winecute_test.dll");
   if (hMissing != NULL) {
-    printf("ERROR: nonexistent DLL unexpectedly loaded\n");
-    fprintf(stderr, "ERROR: nonexistent DLL unexpectedly loaded\n");
+    emit_out("ERROR: nonexistent DLL unexpectedly loaded\n");
     FreeLibrary(hMissing);
-    fflush(stdout);
-    fflush(stderr);
     return 4;
   }
-  printf("MISSING_LOAD nonexistent_winecute_test.dll\n");
+  emit_out("MISSING_LOAD nonexistent_winecute_test.dll\n");
 
   ULONGLONG t1 = GetTickCount64();
   if (t1 < t0) {
-    printf("ERROR: non-monotonic GetTickCount64\n");
-    fprintf(stderr, "ERROR: non-monotonic GetTickCount64\n");
-    fflush(stdout);
-    fflush(stderr);
+    emit_out("ERROR: non-monotonic GetTickCount64\n");
     return 5;
   }
 
-  printf("MULDIV_CALLS=%d\n", iterations);
-  printf("CHECKSUM=0x%08x\n", checksum);
-  printf("WINECUTE_PROBE_DONE\n");
-  fflush(stdout);
+  emit_out("MULDIV_CALLS=%d\n", iterations);
+  emit_out("CHECKSUM=0x%08x\n", checksum);
+  emit_out("WINECUTE_PROBE_DONE\n");
   return 0;
 }
