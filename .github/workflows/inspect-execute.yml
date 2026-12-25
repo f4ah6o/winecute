@@ -1,19 +1,30 @@
-name: Inspect disjukr/execute onOutput & MulDiv hook points
+name: Inspect disjukr/execute (temporary)
 on:
   push:
     branches: [gemini/muldiv-wasm-integration]
-
 jobs:
-  inspect-execute:
+  inspect:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect how tests capture stdout from runProcessGroup
+      - name: Inspect stdout/console write in disjukr/execute
         run: |
-          git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
-          cd /tmp/disjukr-execute
-          echo "=== lib/tests with TextDecoder or output ==="
-          grep -rn -C 6 "runProcessGroup" lib/tests/ | head -n 80 || true
-          echo "=== process-group.js broker.onmessage ==="
-          grep -n -C 15 "kind === 'output'" lib/browser/process-group.js || true
-          echo "=== server-worker.js kind === 'output' ==="
-          grep -n -C 12 "kind === 'output'" lib/browser/server-worker.js || true
+          mkdir -p /tmp/ex && cd /tmp/ex
+          git init -q
+          git remote add origin https://github.com/disjukr/execute.git
+          git fetch --depth 1 origin ec784aa5e7c993f341788901a544722d76882db2
+          git checkout -q FETCH_HEAD
+          echo "=== lib/tests/user32-dialog-template files ==="
+          ls -la lib/tests/user32-dialog-template/
+          for f in lib/tests/user32-dialog-template/*.c lib/tests/user32-dialog-template/*.mjs; do
+            echo "--- $f ---"
+            head -n 120 "$f"
+          done
+          echo "=== lib/tests/condition-mask files ==="
+          ls -la lib/tests/condition-mask/ || true
+          head -n 80 lib/tests/condition-mask/*.c lib/tests/condition-mask/*.mjs 2>/dev/null || true
+          echo "=== guest_console_write in lib/process/ ==="
+          grep -rn "guest_console_write\|consoleWrite\|STD_OUTPUT_HANDLE\|consoleAccess" lib/process/ lib/browser/ | head -n 60
+          echo "=== lib/browser/run.js fileWrite ==="
+          sed -n '1445,1485p' lib/browser/run.js
+          echo "=== lib/browser/run.js consoleAccess ==="
+          grep -rn -C 5 "consoleAccess" lib/browser/ | head -n 60
