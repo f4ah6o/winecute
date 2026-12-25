@@ -6,13 +6,8 @@ jobs:
   inspect-muldiv-dispatch:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect run.js traceImages and process-worker.js execute() call
+      - name: Check how Pulmu AOT matches pages
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "=== run.js lines 785-815 (traceImages) ==="
-          sed -n '785,815p' lib/browser/run.js
-          echo "=== process-worker.js lines 160-240 ==="
-          sed -n '160,240p' lib/browser/process-worker.js
-          echo "=== server-worker.js lines 4205-4230 ==="
-          sed -n '4205,4230p' lib/browser/server-worker.js
+          grep -n -C 12 "createPulmuAot\|pulmuPageKey" lib/browser/server-worker.js lib/pulmu/*.js 2>/dev/null | head -n 65 || true
