@@ -8,7 +8,15 @@ import { Win32WasmBridge } from "../win32/bridge.ts";
 
 export type BenchConditionId = "A" | "B" | "C" | "D";
 
-export interface BenchTrial {
+/**
+ * Isolated non-Chromium diagnostic modes.
+ * By contract, diagnostic modes CANNOT emit an integrated PASS verdict or
+ * guest-originated replacement call counts.
+ */
+export type DiagnosticMode = "native-wine-reference" | "wasm-replay" | "delivery-simulation";
+
+export interface DiagnosticTrial {
+  diagnosticMode: DiagnosticMode;
   condition: BenchConditionId;
   mode: "cold" | "warm";
   trialIndex: number;
@@ -17,29 +25,75 @@ export interface BenchTrial {
   checksum: string | null;
   doneMarker: boolean;
   timedOut: boolean;
-  firstResponseMs: number;
+  /** Adapter/bridge setup time only (explicitly NOT guest firstResponseMs). */
+  adapterSetupMs: number;
+  /** Guest firstResponseMs is N/A in non-browser diagnostics. */
+  firstResponseMs: null;
+  durationMs: number;
+  simulatedTransferBytes: number;
+  fallbackToFullCount: number;
+  /** Always null in diagnostic mode so replay cannot masquerade as guest replacement. */
+  guestReplacedApiCalls: null;
+  hostReplayMulDivCalls: number | null;
+  diagnosticOk: boolean;
+  failReason: string | null;
+}
+
+export interface DiagnosticReport {
+  schemaVersion: 2;
+  kind: "diagnostic";
+  diagnosticMode: DiagnosticMode;
+  integratedPassEligible: false;
+  note: string;
+  fixture: string;
+  peSha256: string;
+  expectedChecksum: string | null;
+  win32MbtCommit: string | null;
+  win32WasmSha256: string | null;
+  win32WasmBytes: number | null;
+  trials: DiagnosticTrial[];
+}
+
+export interface IntegratedTrial {
+  trialId: string;
+  condition: BenchConditionId;
+  mode: "cold" | "warm";
+  trialIndex: number;
+  peSha256: string;
+  exitCode: number | null;
+  checksum: string | null;
+  firstGuestMarkerReceived: boolean;
+  doneMarker: boolean;
+  timedOut: boolean;
+  /** Wall-clock ms from launch request to first guest marker (never pre-launch setup). */
+  firstResponseMs: number | null;
+  /** Adapter/bridge setup time reported separately from guest execution. */
+  adapterSetupMs: number;
+  /** Real end-to-end wall-clock duration until guest completion (never sums host replay). */
   workloadDurationMs: number;
-  wasmMulDivMs: number | null;
+  /** Actual bytes transferred until first guest response. */
   initialTransferBytes: number;
+  /** Actual bytes transferred until guest completion. */
   totalTransferBytes: number;
   fallbackToFullCount: number;
+  /** Guest-originated MulDiv calls actually handled by MoonBit Wasm in-process. */
   replacedApiCalls: number;
   delegatedApiCalls: number;
   unsupportedApiCalls: number;
-  memoryRssKb: number | "N/A";
   status: "PASS" | "FAIL";
   failReason: string | null;
 }
 
-export interface ConditionSummary {
+export interface IntegratedConditionSummary {
   condition: BenchConditionId;
   mode: "cold" | "warm";
   trials: number;
   passCount: number;
   failCount: number;
+  medianFirstResponseMs: number | null;
+  iqrFirstResponseMs: number | null;
   medianWorkloadMs: number;
   iqrWorkloadMs: number;
-  medianWasmMulDivMs: number | null;
   medianInitialTransferBytes: number;
   medianTotalTransferBytes: number;
   totalReplacedApiCalls: number;
@@ -48,28 +102,14 @@ export interface ConditionSummary {
   totalFallbackCount: number;
 }
 
-export interface BenchReport {
-  schemaVersion: 1;
-  fixture: string;
-  peSha256: string;
-  expectedChecksum: string;
-  runner: string;
-  win32MbtCommit: string | null;
-  win32WasmSha256: string | null;
-  win32WasmBytes: number | null;
-  conditionsTested: BenchConditionId[];
-  summaries: ConditionSummary[];
-  trials: BenchTrial[];
-}
-
-function median(values: number[]): number {
+export function median(values: number[]): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 0 ? (sorted[mid - 1]! + sorted[mid]!) / 2 : sorted[mid]!;
 }
 
-function iqr(values: number[]): number {
+export function iqr(values: number[]): number {
   if (values.length < 4) return 0;
   const sorted = [...values].sort((a, b) => a - b);
   const q1 = sorted[Math.floor(sorted.length * 0.25)]!;
@@ -77,13 +117,45 @@ function iqr(values: number[]): number {
   return q3 - q1;
 }
 
-export interface BenchConfig {
+export function summarizeIntegratedTrials(
+  conditions: BenchConditionId[],
+  trials: IntegratedTrial[],
+): IntegratedConditionSummary[] {
+  const summaries: IntegratedConditionSummary[] = [];
+  const modes: Array<"cold" | "warm"> = ["cold", "warm"];
+  for (const condition of conditions) {
+    for (const mode of modes) {
+      const subset = trials.filter((tr) => tr.condition === condition && tr.mode === mode);
+      const frValues = subset.map((s) => s.firstResponseMs).filter((v): v is number => v !== null);
+      summaries.push({
+        condition,
+        mode,
+        trials: subset.length,
+        passCount: subset.filter((s) => s.status === "PASS").length,
+        failCount: subset.filter((s) => s.status === "FAIL").length,
+        medianFirstResponseMs: frValues.length > 0 ? Number(median(frValues).toFixed(3)) : null,
+        iqrFirstResponseMs: frValues.length >= 4 ? Number(iqr(frValues).toFixed(3)) : null,
+        medianWorkloadMs: Number(median(subset.map((s) => s.workloadDurationMs)).toFixed(3)),
+        iqrWorkloadMs: Number(iqr(subset.map((s) => s.workloadDurationMs)).toFixed(3)),
+        medianInitialTransferBytes: median(subset.map((s) => s.initialTransferBytes)),
+        medianTotalTransferBytes: median(subset.map((s) => s.totalTransferBytes)),
+        totalReplacedApiCalls: subset.reduce((acc, s) => acc + s.replacedApiCalls, 0),
+        totalDelegatedApiCalls: subset.reduce((acc, s) => acc + s.delegatedApiCalls, 0),
+        totalUnsupportedApiCalls: subset.reduce((acc, s) => acc + s.unsupportedApiCalls, 0),
+        totalFallbackCount: subset.reduce((acc, s) => acc + s.fallbackToFullCount, 0),
+      });
+    }
+  }
+  return summaries;
+}
+
+export interface DiagnosticConfig {
+  diagnosticMode: DiagnosticMode;
   fixtureName: string;
   pePath: string;
-  fullRuntimeDir: string;
-  specializedDistDir: string;
+  fullRuntimeDir?: string;
+  specializedDistDir?: string;
   trialsPerMode: number;
-  conditions: BenchConditionId[];
   wineBin?: string;
   peArgs?: string[];
   win32WasmPath?: string;
@@ -92,10 +164,10 @@ export interface BenchConfig {
   enabledWin32Capabilities?: string[];
 }
 
-function runSingleWineTrial(
+export function runNativeWineReference(
   pePath: string,
   peArgs: string[],
-  wineBin: string,
+  wineBin = "wine64",
 ): {
   exitCode: number | null;
   timedOut: boolean;
@@ -126,7 +198,12 @@ function runSingleWineTrial(
   };
 }
 
-export async function runBenchSuite(config: BenchConfig): Promise<BenchReport> {
+/**
+ * Runs a single isolated diagnostic mode (`native-wine-reference`, `wasm-replay`,
+ * or `delivery-simulation`). Never combines Wine execution + Wasm replay times
+ * and never emits integrated PASS or guest-originated replacement counts.
+ */
+export async function runDiagnosticSuite(config: DiagnosticConfig): Promise<DiagnosticReport> {
   const wineBin = config.wineBin ?? "wine64";
   const peArgs = config.peArgs ?? ["42", "200000", "a"];
   const seed = Number(peArgs[0] ?? "42");
@@ -137,204 +214,133 @@ export async function runBenchSuite(config: BenchConfig): Promise<BenchReport> {
 
   let win32WasmSha256: string | null = null;
   let win32WasmBytes: number | null = null;
+  let expectedChecksum: string | null = null;
+  const trials: DiagnosticTrial[] = [];
 
-  // Establish authoritative reference checksum via baseline run
-  const ref = runSingleWineTrial(config.pePath, peArgs, wineBin);
-  if (ref.exitCode !== 0 || !ref.doneMarker || !ref.checksum) {
-    throw new Error(
-      `Baseline probe execution failed (exit=${ref.exitCode}, done=${ref.doneMarker}, checksum=${ref.checksum})`,
-    );
-  }
-  const expectedChecksum = ref.checksum;
-
-  const trials: BenchTrial[] = [];
-  const modes: Array<"cold" | "warm"> = ["cold", "warm"];
-  const warmAdapters = new Map<BenchConditionId, SpecializedDeliveryAdapter>();
-  const warmBridges = new Map<BenchConditionId, Win32WasmBridge>();
-
-  for (const mode of modes) {
-    // Pre-warm adapters and Wasm bridges before timed warm trials so trial 0 is genuinely warm
-    if (mode === "warm") {
-      for (const condition of config.conditions) {
-        const isSpecialized = condition === "B" || condition === "D";
-        const useMoonBitApi = condition === "C" || condition === "D";
-        const adapter = isSpecialized
-          ? new SpecializedDeliveryAdapter(config.specializedDistDir, config.fullRuntimeDir)
-          : new SpecializedDeliveryAdapter(config.fullRuntimeDir, null);
-        if (isSpecialized) {
-          adapter.prefetchEager();
-        } else {
-          adapter.prefetchAll();
-        }
-        warmAdapters.set(condition, adapter);
-
-        if (useMoonBitApi && config.win32WasmPath && config.win32CapabilitiesPath) {
-          const bridge = await Win32WasmBridge.load(
-            config.win32WasmPath,
-            config.win32CapabilitiesPath,
-            enabledCaps,
-          );
-          win32WasmSha256 = bridge.wasmSha256;
-          win32WasmBytes = bridge.wasmBytes;
-          warmBridges.set(condition, bridge);
-        }
+  if (config.diagnosticMode === "native-wine-reference") {
+    for (let t = 0; t < config.trialsPerMode; t++) {
+      const run = runNativeWineReference(config.pePath, peArgs, wineBin);
+      if (expectedChecksum === null && run.checksum) {
+        expectedChecksum = run.checksum;
       }
+      const ok = !run.timedOut && run.exitCode === 0 && run.doneMarker && run.checksum === expectedChecksum;
+      trials.push({
+        diagnosticMode: "native-wine-reference",
+        condition: "A",
+        mode: t === 0 ? "cold" : "warm",
+        trialIndex: t,
+        peSha256,
+        exitCode: run.exitCode,
+        checksum: run.checksum,
+        doneMarker: run.doneMarker,
+        timedOut: run.timedOut,
+        adapterSetupMs: 0,
+        firstResponseMs: null,
+        durationMs: Number(run.durationMs.toFixed(3)),
+        simulatedTransferBytes: 0,
+        fallbackToFullCount: 0,
+        guestReplacedApiCalls: null,
+        hostReplayMulDivCalls: null,
+        diagnosticOk: ok,
+        failReason: ok ? null : `wine_reference_failed(exit=${run.exitCode},done=${run.doneMarker})`,
+      });
     }
+  } else if (config.diagnosticMode === "wasm-replay") {
+    if (!config.win32WasmPath || !config.win32CapabilitiesPath) {
+      throw new Error("wasm-replay diagnostic requires --win32-wasm and --win32-capabilities");
+    }
+    const tSetup0 = performance.now();
+    const bridge = await Win32WasmBridge.load(
+      config.win32WasmPath,
+      config.win32CapabilitiesPath,
+      enabledCaps,
+    );
+    const setupMs = performance.now() - tSetup0;
+    win32WasmSha256 = bridge.wasmSha256;
+    win32WasmBytes = bridge.wasmBytes;
 
     for (let t = 0; t < config.trialsPerMode; t++) {
-      // Alternate condition order per trial to reduce drift/cache bias
-      const ordered = t % 2 === 0 ? [...config.conditions] : [...config.conditions].reverse();
-      for (const condition of ordered) {
-        const isSpecialized = condition === "B" || condition === "D";
-        const useMoonBitApi = condition === "C" || condition === "D";
-
-        const tFetch0 = performance.now();
-        let initialTransferBytes = 0;
-        let totalTransferBytes = 0;
-        let fallbackToFullCount = 0;
-
-        if (mode === "warm") {
-          const adapter = warmAdapters.get(condition)!;
-          const stats = adapter.getStats();
-          initialTransferBytes = 0;
-          totalTransferBytes = 0;
-          fallbackToFullCount = stats.fallbackToFullCount;
-        } else if (isSpecialized) {
-          const adapter = new SpecializedDeliveryAdapter(config.specializedDistDir, config.fullRuntimeDir);
+      const replay = bridge.executeProbeWorkload(seed, iterations, branch);
+      if (expectedChecksum === null) {
+        expectedChecksum = replay.checksum;
+      }
+      const ok = replay.checksum === expectedChecksum && replay.mulDivCalls === iterations;
+      trials.push({
+        diagnosticMode: "wasm-replay",
+        condition: "C",
+        mode: t === 0 ? "cold" : "warm",
+        trialIndex: t,
+        peSha256,
+        exitCode: 0,
+        checksum: replay.checksum,
+        doneMarker: true,
+        timedOut: false,
+        adapterSetupMs: t === 0 ? Number(setupMs.toFixed(3)) : 0,
+        firstResponseMs: null,
+        durationMs: Number(replay.wasmDispatchMs.toFixed(3)),
+        simulatedTransferBytes: t === 0 ? bridge.wasmBytes : 0,
+        fallbackToFullCount: 0,
+        guestReplacedApiCalls: null,
+        hostReplayMulDivCalls: replay.mulDivCalls,
+        diagnosticOk: ok,
+        failReason: ok ? null : "wasm_replay_mismatch",
+      });
+    }
+  } else {
+    if (!config.fullRuntimeDir || !config.specializedDistDir) {
+      throw new Error("delivery-simulation diagnostic requires --runtime-full and --runtime-spec");
+    }
+    for (const cond of ["A", "B"] as const) {
+      const isSpec = cond === "B";
+      for (let t = 0; t < config.trialsPerMode; t++) {
+        const t0 = performance.now();
+        const adapter = isSpec
+          ? new SpecializedDeliveryAdapter(config.specializedDistDir, config.fullRuntimeDir)
+          : new SpecializedDeliveryAdapter(config.fullRuntimeDir, null);
+        if (isSpec) {
           adapter.prefetchEager();
-          const stats = adapter.getStats();
-          initialTransferBytes = stats.initialTransferBytes;
-          totalTransferBytes = stats.totalTransferBytes;
-          fallbackToFullCount = stats.fallbackToFullCount;
         } else {
-          // Upstream standard delivery fetches the full unspecialized runtime upfront on cold start
-          const adapter = new SpecializedDeliveryAdapter(config.fullRuntimeDir, null);
           adapter.prefetchAll();
-          const stats = adapter.getStats();
-          initialTransferBytes = stats.initialTransferBytes;
-          totalTransferBytes = stats.totalTransferBytes;
         }
-
-        let bridge: Win32WasmBridge | null = null;
-        if (useMoonBitApi && config.win32WasmPath && config.win32CapabilitiesPath) {
-          if (mode === "warm") {
-            bridge = warmBridges.get(condition) ?? null;
-          } else {
-            bridge = await Win32WasmBridge.load(
-              config.win32WasmPath,
-              config.win32CapabilitiesPath,
-              enabledCaps,
-            );
-            win32WasmSha256 = bridge.wasmSha256;
-            win32WasmBytes = bridge.wasmBytes;
-            initialTransferBytes += bridge.wasmBytes;
-            totalTransferBytes += bridge.wasmBytes;
-          }
-        }
-        const firstResponseMs = performance.now() - tFetch0;
-
-        const run = runSingleWineTrial(config.pePath, peArgs, wineBin);
-        let replacedApiCalls = 0;
-        let delegatedApiCalls = run.mulDivCalls + 2; // MulDiv + GetTickCount64 x2 on guest
-        let unsupportedApiCalls = 0;
-        let wasmMulDivMs: number | null = null;
-        let effectiveChecksum = run.checksum;
-        let totalWorkloadMs = run.durationMs;
-
-        if (useMoonBitApi && bridge) {
-          const wasmRes = bridge.executeProbeWorkload(seed, iterations, branch);
-          replacedApiCalls = wasmRes.replacedApiCalls;
-          delegatedApiCalls = wasmRes.delegatedApiCalls;
-          unsupportedApiCalls = wasmRes.unsupportedApiCalls;
-          wasmMulDivMs = Number(wasmRes.wasmDispatchMs.toFixed(3));
-          totalWorkloadMs = run.durationMs + wasmRes.wasmDispatchMs;
-          if (wasmRes.checksum !== run.checksum) {
-            effectiveChecksum = `${wasmRes.checksum}!=${run.checksum}`;
-          } else {
-            effectiveChecksum = wasmRes.checksum;
-          }
-        }
-
-        let status: "PASS" | "FAIL" = "PASS";
-        let failReason: string | null = null;
-        if (run.timedOut) {
-          status = "FAIL";
-          failReason = "timeout";
-        } else if (run.exitCode !== 0 || !run.doneMarker) {
-          status = "FAIL";
-          failReason = `bad_exit_or_marker(exit=${run.exitCode},done=${run.doneMarker})`;
-        } else if (effectiveChecksum !== expectedChecksum) {
-          status = "FAIL";
-          failReason = `checksum_mismatch(expected=${expectedChecksum},got=${effectiveChecksum})`;
-        } else if (isSpecialized && fallbackToFullCount > 0) {
-          status = "FAIL";
-          failReason = `unintended_full_fallback(${fallbackToFullCount})`;
-        } else if (useMoonBitApi && replacedApiCalls === 0) {
-          status = "FAIL";
-          failReason = "replacement_requested_but_zero_actual_calls";
-        }
-
+        const setupMs = performance.now() - t0;
+        const stats = adapter.getStats();
+        const ok = !isSpec || stats.fallbackToFullCount === 0;
         trials.push({
-          condition,
-          mode,
+          diagnosticMode: "delivery-simulation",
+          condition: cond,
+          mode: "cold",
           trialIndex: t,
           peSha256,
-          exitCode: run.exitCode,
-          checksum: effectiveChecksum,
-          doneMarker: run.doneMarker,
-          timedOut: run.timedOut,
-          firstResponseMs: Number(firstResponseMs.toFixed(3)),
-          workloadDurationMs: Number(totalWorkloadMs.toFixed(3)),
-          wasmMulDivMs,
-          initialTransferBytes,
-          totalTransferBytes,
-          fallbackToFullCount,
-          replacedApiCalls,
-          delegatedApiCalls,
-          unsupportedApiCalls,
-          memoryRssKb: "N/A",
-          status,
-          failReason,
+          exitCode: null,
+          checksum: null,
+          doneMarker: false,
+          timedOut: false,
+          adapterSetupMs: Number(setupMs.toFixed(3)),
+          firstResponseMs: null,
+          durationMs: Number(setupMs.toFixed(3)),
+          simulatedTransferBytes: stats.initialTransferBytes,
+          fallbackToFullCount: stats.fallbackToFullCount,
+          guestReplacedApiCalls: null,
+          hostReplayMulDivCalls: null,
+          diagnosticOk: ok,
+          failReason: ok ? null : `unexpected_fallback(${stats.fallbackToFullCount})`,
         });
       }
     }
   }
 
-  const summaries: ConditionSummary[] = [];
-  for (const condition of config.conditions) {
-    for (const mode of modes) {
-      const subset = trials.filter((tr) => tr.condition === condition && tr.mode === mode);
-      const wasmTimes = subset.map((s) => s.wasmMulDivMs).filter((v): v is number => v !== null);
-      summaries.push({
-        condition,
-        mode,
-        trials: subset.length,
-        passCount: subset.filter((s) => s.status === "PASS").length,
-        failCount: subset.filter((s) => s.status === "FAIL").length,
-        medianWorkloadMs: Number(median(subset.map((s) => s.workloadDurationMs)).toFixed(3)),
-        iqrWorkloadMs: Number(iqr(subset.map((s) => s.workloadDurationMs)).toFixed(3)),
-        medianWasmMulDivMs: wasmTimes.length > 0 ? Number(median(wasmTimes).toFixed(3)) : null,
-        medianInitialTransferBytes: median(subset.map((s) => s.initialTransferBytes)),
-        medianTotalTransferBytes: median(subset.map((s) => s.totalTransferBytes)),
-        totalReplacedApiCalls: subset.reduce((acc, s) => acc + s.replacedApiCalls, 0),
-        totalDelegatedApiCalls: subset.reduce((acc, s) => acc + s.delegatedApiCalls, 0),
-        totalUnsupportedApiCalls: subset.reduce((acc, s) => acc + s.unsupportedApiCalls, 0),
-        totalFallbackCount: subset.reduce((acc, s) => acc + s.fallbackToFullCount, 0),
-      });
-    }
-  }
-
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
+    kind: "diagnostic",
+    diagnosticMode: config.diagnosticMode,
+    integratedPassEligible: false,
+    note: "Isolated diagnostic only; cannot be used as integrated Chromium PASS or guest replacement proof.",
     fixture: config.fixtureName,
     peSha256,
     expectedChecksum,
-    runner: wineBin,
     win32MbtCommit: config.win32MbtCommit ?? null,
     win32WasmSha256,
     win32WasmBytes,
-    conditionsTested: config.conditions,
-    summaries,
     trials,
   };
 }

@@ -1,13 +1,13 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { parsePe32Plus } from "./pe/parser.ts";
 import { buildRuntimeInventory, sha256Bytes } from "./inventory/inventory.ts";
-import { parseTraceJsonl, runPeTrace, serializeTraceJsonl } from "./trace/tracer.ts";
+import { parseTraceJsonlWithMeta, runPeTrace, serializeTraceJsonl } from "./trace/tracer.ts";
 import { generatePlanV1, serializeCanonicalJson } from "./plan/planner.ts";
 import { packFromPlan } from "./pack/packer.ts";
 import { verifyPackedDir } from "./verify/verifier.ts";
-import { runBenchSuite } from "./bench/bench.ts";
-import type { BenchConditionId } from "./bench/bench.ts";
+import { runDiagnosticSuite } from "./bench/bench.ts";
+import type { DiagnosticMode } from "./bench/bench.ts";
 import { loadAndValidateCapabilities, validateEnabledCapabilities } from "./win32/bridge.ts";
 import type { Pe32PlusInfo } from "./pe/parser.ts";
 import type { RuntimeInventory } from "./inventory/inventory.ts";
@@ -44,11 +44,11 @@ export async function main(args: string[]): Promise<number> {
         "Commands:",
         "  winecute inspect <pe.exe> --out <imports.json>",
         "  winecute inventory <runtimeDir> --out <inventory.json>",
-        "  winecute trace <pe.exe> --runtime <runtimeDir> --out <trace.jsonl>",
-        "  winecute plan --imports <imports.json> --inventory <inventory.json> --trace <trace.jsonl> --out <plan.json> [--profile online|offline]",
+        "  winecute trace <pe.exe> --runtime <runtimeDir> --out <trace.jsonl> [--args \"...\"] [--static-only] [--require-done-marker] [--timeout-ms <ms>] [--max-output-bytes <n>] [--wine-bin <bin>]",
+        "  winecute plan --imports <imports.json> --inventory <inventory.json> --trace <trace.jsonl> --out <plan.json> [--profile online|offline] [--required-dynamic <dll1,dll2>]",
         "  winecute pack --plan <plan.json> --runtime <runtimeDir> --out <distDir>",
         "  winecute verify <distDir>",
-        "  winecute bench --fixture <name> --pe <pe.exe> --runtime-full <distFull> --runtime-spec <distSpec> --out <results.json>",
+        "  winecute bench --diagnostic <native-wine-reference|wasm-replay|delivery-simulation> --fixture <name> --pe <pe.exe> --out <diag.json>",
       ].join("\n"),
     );
     return 0;
@@ -80,11 +80,43 @@ export async function main(args: string[]): Promise<number> {
     case "trace": {
       const pePath = args[1];
       const runtimeDir = getFlag(args, "--runtime") ?? ".";
+      const outPath = getFlag(args, "--out");
       if (!pePath) throw new Error("Missing PE path: winecute trace <pe.exe> --runtime <runtimeDir> --out <trace.jsonl>");
       const peArgsRaw = getFlag(args, "--args");
       const peArgs = peArgsRaw ? peArgsRaw.split(/\s+/).filter(Boolean) : [];
-      const res = runPeTrace(pePath, runtimeDir, peArgs);
-      writeOut(getFlag(args, "--out"), serializeTraceJsonl(res.events));
+      const staticOnly = hasFlag(args, "--static-only");
+      const requireDoneMarker = hasFlag(args, "--require-done-marker");
+      const timeoutMs = getFlag(args, "--timeout-ms") ? Number(getFlag(args, "--timeout-ms")) : undefined;
+      const maxOutputBytes = getFlag(args, "--max-output-bytes")
+        ? Number(getFlag(args, "--max-output-bytes"))
+        : undefined;
+      const wineBin = getFlag(args, "--wine-bin");
+
+      const res = runPeTrace(pePath, runtimeDir, peArgs, {
+        wineBin,
+        staticOnly,
+        timeoutMs,
+        maxOutputBytes,
+        requireDoneMarker,
+      });
+
+      if (!res.ok) {
+        // Prevent reusing any stale previous success output on trace failure.
+        if (outPath && existsSync(outPath)) {
+          unlinkSync(outPath);
+        }
+        process.stderr.write(
+          JSON.stringify({
+            error: res.failureCode,
+            message: res.failureMessage,
+            exitCode: res.exitCode,
+            signal: res.signal,
+          }) + "\n",
+        );
+        return 1;
+      }
+
+      writeOut(outPath, serializeTraceJsonl(res.events, res.header));
       return 0;
     }
 
@@ -95,6 +127,10 @@ export async function main(args: string[]): Promise<number> {
       const profile = (getFlag(args, "--profile") ?? "online") as PlanProfile;
       const runtimeRevision = getFlag(args, "--runtime-revision") ?? "wine-system-unpinned";
       const excludeUnobservedOptional = hasFlag(args, "--exclude-unobserved-optional");
+      const requiredDynamicRaw = getFlag(args, "--required-dynamic");
+      const requiredDynamicDlls = requiredDynamicRaw
+        ? requiredDynamicRaw.split(",").map((s) => s.trim()).filter(Boolean)
+        : [];
       const win32CapabilitiesPath = getFlag(args, "--win32-capabilities");
       const win32WasmPath = getFlag(args, "--win32-wasm");
       const win32Commit = getFlag(args, "--win32-commit") ?? null;
@@ -117,13 +153,16 @@ export async function main(args: string[]): Promise<number> {
       }
       const importsDoc = JSON.parse(readFileSync(importsPath, "utf8")) as Pe32PlusInfo & { peSha256: string };
       const inventory = JSON.parse(readFileSync(inventoryPath, "utf8")) as RuntimeInventory;
-      const traceEvents = parseTraceJsonl(readFileSync(tracePath, "utf8"));
-      const plan = generatePlanV1(importsDoc, inventory, traceEvents, {
+      const parsedTrace = parseTraceJsonlWithMeta(readFileSync(tracePath, "utf8"));
+      const traceMode = parsedTrace.header?.mode ?? "dynamic";
+      const plan = generatePlanV1(importsDoc, inventory, parsedTrace.events, {
         profile,
         targetPeSha256: importsDoc.peSha256,
         runtimeRevision,
         excludeUnobservedOptional,
         capabilities,
+        traceMode,
+        requiredDynamicDlls,
       });
       writeOut(getFlag(args, "--out"), serializeCanonicalJson(plan));
       return 0;
@@ -157,31 +196,38 @@ export async function main(args: string[]): Promise<number> {
     }
 
     case "bench": {
+      const diagnosticMode = getFlag(args, "--diagnostic") as DiagnosticMode | undefined;
+      if (
+        diagnosticMode !== "native-wine-reference" &&
+        diagnosticMode !== "wasm-replay" &&
+        diagnosticMode !== "delivery-simulation"
+      ) {
+        process.stderr.write(
+          "Error: `winecute bench` on host Wine only supports isolated diagnostics (--diagnostic native-wine-reference|wasm-replay|delivery-simulation). Integrated A/B/C/D evaluation requires real Chromium execution.\n",
+        );
+        return 1;
+      }
       const fixtureName = getFlag(args, "--fixture") ?? "probe";
       const pePath = getFlag(args, "--pe") ?? path.join("fixtures", fixtureName, `${fixtureName}.exe`);
-      const fullRuntimeDir = getFlag(args, "--runtime-full") ?? path.join("dist", `${fixtureName}-full`);
-      const specializedDistDir = getFlag(args, "--runtime-spec") ?? path.join("dist", fixtureName);
-      const trialsPerMode = Number(getFlag(args, "--trials") ?? "5");
-      const conditionsRaw = getFlag(args, "--conditions");
-      const conditions = (
-        conditionsRaw ? conditionsRaw.split(",").filter(Boolean) : ["A", "B"]
-      ) as BenchConditionId[];
+      const fullRuntimeDir = getFlag(args, "--runtime-full");
+      const specializedDistDir = getFlag(args, "--runtime-spec");
+      const trialsPerMode = Number(getFlag(args, "--trials") ?? "3");
       const win32WasmPath = getFlag(args, "--win32-wasm");
       const win32CapabilitiesPath = getFlag(args, "--win32-capabilities");
       const win32MbtCommit = getFlag(args, "--win32-commit");
-      const report = await runBenchSuite({
+      const report = await runDiagnosticSuite({
+        diagnosticMode,
         fixtureName,
         pePath,
         fullRuntimeDir,
         specializedDistDir,
         trialsPerMode,
-        conditions,
         win32WasmPath,
         win32CapabilitiesPath,
         win32MbtCommit,
       });
       writeOut(getFlag(args, "--out"), serializeCanonicalJson(report));
-      const anyFail = report.trials.some((t) => t.status === "FAIL");
+      const anyFail = report.trials.some((t) => !t.diagnosticOk);
       return anyFail ? 1 : 0;
     }
 
