@@ -235,9 +235,16 @@ function buildBrowserHtml(): string {
           }
         }
       } else {
-        // Matches upstream disjukr/execute launch.ts eager amd64Libraries preload
-        const mod = await import("/assets/amd64-libraries.js");
-        eagerDlls = Array.isArray(mod.amd64Libraries) ? [...mod.amd64Libraries] : [];
+        // Exact upstream disjukr/execute lib/browser/amd64-libraries.js eager preload list
+        // (compiled into server-worker.js at build time, not served as a standalone file).
+        eagerDlls = [
+          "kernelbase.dll", "user32.dll", "gdi32.dll", "dwmapi.dll", "shell32.dll", "dcomp.dll",
+          "comctl32.dll", "comdlg32.dll", "propsys.dll", "combase.dll", "ole32.dll", "dxgi.dll",
+          "d3d9.dll", "rpcrt4.dll", "shlwapi.dll", "ucrtbase.dll", "crypt32.dll", "cryptsp.dll", "oleaut32.dll",
+          "uiautomationcore.dll", "sechost.dll", "shcore.dll", "version.dll", "urlmon.dll", "iertutil.dll", "bcrypt.dll",
+          "gdiplus.dll", "winspool.drv", "uxtheme.dll", "elscore.dll", "dwrite.dll", "bcp47langs.dll",
+          "powrprof.dll", "wintypes.dll", "imm32.dll", "cfgmgr32.dll", "userenv.dll", "profapi.dll", "winmm.dll", "msctf.dll",
+        ];
       }
 
       const verifyHashes = Boolean(cfg.verifyHashes);
@@ -274,13 +281,13 @@ function buildBrowserHtml(): string {
         throw new HarnessFailure("wasm_compile", "WASM_COMPILE_ERROR", "/assets/process.wasm", 200, String(err));
       }
 
-      const files = new Map();
-      files.set("C:\\\\probe.exe", probeBytes);
+      const files = Object.create(null);
+      files["C:\\\\probe.exe"] = probeBytes;
       if (helperBytes) {
-        files.set("C:\\\\probe_helper.dll", helperBytes);
+        files["C:\\\\probe_helper.dll"] = helperBytes;
       }
       if (branchBBytes) {
-        files.set("C:\\\\probe_branch_b.dll", branchBBytes);
+        files["C:\\\\probe_branch_b.dll"] = branchBBytes;
       }
       if (cfg.trialInput) {
         const inputText =
@@ -288,10 +295,10 @@ function buildBrowserHtml(): string {
           String(cfg.trialInput.seed) + " " +
           String(cfg.trialInput.iterations) + " " +
           cfg.trialInput.branch + "\\n";
-        files.set("C:\\\\winecute_input.txt", encoder.encode(inputText));
+        files["C:\\\\winecute_input.txt"] = encoder.encode(inputText);
       }
       for (const [name, bytes] of dllEntries) {
-        files.set(name, bytes);
+        files[name] = bytes;
       }
 
       const runOptions = {
