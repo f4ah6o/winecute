@@ -1,0 +1,21 @@
+name: Inspect disjukr/execute onOutput & MulDiv hook points
+on:
+  push:
+    branches: [gemini/muldiv-wasm-integration]
+
+jobs:
+  inspect-execute:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Inspect onOutput and native PC binding
+        run: |
+          git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
+          cd /tmp/disjukr-execute
+          echo "=== launch.ts runProcessGroup ==="
+          grep -n -C 12 "runProcessGroup" lib/browser/launch.ts | head -n 60 || true
+          echo "=== process-group.js export & onOutput ==="
+          grep -n -C 10 "export.*runProcessGroup\|onOutput\|stdout\|console" lib/browser/process-group.js | head -n 80 || true
+          echo "=== core.c native_dxgk_feature_pc usage ==="
+          grep -n -C 12 "native_dxgk_feature_pc" lib/process/core.c | head -n 60 || true
+          echo "=== run.js bindNativeDxgkFeaturePC ==="
+          grep -n -C 15 "bindNativeDxgkFeaturePC" lib/browser/run.js | head -n 60 || true
