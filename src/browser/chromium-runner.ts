@@ -347,6 +347,16 @@ export async function runSingleChromiumTrial(params: {
   const timeoutMs = params.timeoutMs ?? 90_000;
   params.resetServerLog();
 
+  // Remove stale DevToolsActivePort / Singleton files left behind in reused warm profiles after SIGKILL
+  const activePortPath = path.join(params.profileDir, "DevToolsActivePort");
+  for (const stale of ["DevToolsActivePort", "SingletonLock", "SingletonSocket", "SingletonCookie"]) {
+    try {
+      rmSync(path.join(params.profileDir, stale), { force: true });
+    } catch {
+      // ignore
+    }
+  }
+
   const wallStart = performance.now();
   const chrome = spawn(
     params.chromeBin,
@@ -376,7 +386,6 @@ export async function runSingleChromiumTrial(params: {
   const cdpWorkerErrors: string[] = [];
 
   try {
-    const activePortPath = path.join(params.profileDir, "DevToolsActivePort");
     const portInfo = await waitFor(async () => {
       if (!existsSync(activePortPath)) return null;
       const lines = readFileSync(activePortPath, "utf8").trim().split(/\r?\n/);
