@@ -7,13 +7,15 @@ jobs:
   inspect-execute:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect write/consoleWrite in run.js and core.c
+      - name: Inspect consoleAccess and process-group output
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "=== run.js lines 1435-1475 ==="
-          sed -n '1435,1475p' lib/browser/run.js
-          echo "=== core.c consoleWrite ==="
-          grep -n -C 10 "consoleWrite\|console_write" lib/process/core.c | head -n 50 || true
-          echo "=== run.js STD_OUTPUT / standard handles ==="
-          grep -n -C 8 "StandardOutput\|standardOutput\|stdOut\|stdout\|console" lib/browser/run.js | head -n 60 || true
+          echo "=== server-worker.js consoleAccess ==="
+          grep -n -C 10 "consoleAccess" lib/browser/server-worker.js | head -n 40 || true
+          echo "=== server-worker.js kind === 'output' or postMessage output ==="
+          grep -n -C 6 "output" lib/browser/server-worker.js | head -n 40 || true
+          echo "=== process-group.js resolve( ==="
+          grep -n -C 8 "resolve(" lib/browser/process-group.js | head -n 40 || true
+          echo "=== test/ or example calling runProcessGroup ==="
+          grep -rn -C 5 "runProcessGroup(" test/ lib/ | head -n 50 || true
