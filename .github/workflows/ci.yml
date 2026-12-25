@@ -6,17 +6,15 @@ jobs:
   inspect-muldiv-dispatch:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect core.c CPU_BREAKPOINT, builtin-leaf.h, and run.js core instantiation
+      - name: Inspect core.c CPU_BREAKPOINT handler and run.js kernelbase/process-worker option passing
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "=== core.c lines 3385-3455 (CPU_BREAKPOINT / trap) ==="
-          sed -n '3385,3455p' lib/process/core.c
-          echo "=== core.c lines 3490-3550 ==="
-          sed -n '3490,3550p' lib/process/core.c
-          echo "=== lib/process/builtin-leaf.h (first 60 lines) ==="
-          head -n 60 lib/process/builtin-leaf.h
-          echo "=== run.js core instantiation ==="
-          grep -n -C 12 "new WebAssembly.Instance\|WebAssembly.instantiate" lib/browser/run.js lib/browser/process-worker.js lib/browser/server-worker.js | head -n 80 || true
-          echo "=== run.js export scan header (lines 5140-5175) ==="
-          sed -n '5140,5175p' lib/browser/run.js
+          echo "=== core.c CPU_BREAKPOINT ==="
+          grep -n -C 25 "CPU_BREAKPOINT" lib/process/core.c | head -n 90
+          echo "=== run.js kernelbase / export table start ==="
+          grep -n -C 8 "nativeNtdll\|knownDllNames" lib/browser/run.js | head -n 45
+          echo "=== server-worker.js spawn process-worker ==="
+          grep -n -C 10 "process-worker.js" lib/browser/server-worker.js | head -n 35
+          echo "=== process-worker.js run() call ==="
+          grep -n -C 12 "run(" lib/browser/process-worker.js | head -n 45
