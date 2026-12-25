@@ -7,18 +7,14 @@ jobs:
   inspect:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect process-worker.js 121-220 and core.c/run.js lines
+      - name: Inspect scatter in core.c and run() invocation in process-worker.js
         run: |
           mkdir -p /tmp/ex && cd /tmp/ex
           git init -q
           git remote add origin https://github.com/disjukr/execute.git
           git fetch --depth 1 origin ec784aa5e7c993f341788901a544722d76882db2
           git checkout -q FETCH_HEAD
-          echo "=== process-worker.js 121-220 ==="
-          sed -n '121,220p' lib/browser/process-worker.js
-          echo "=== core.c 480-500 ==="
-          sed -n '480,500p' lib/process/core.c
-          echo "=== run.js 4830-4845 ==="
-          sed -n '4830,4845p' lib/browser/run.js
-          echo "=== run.js 5030-5048 ==="
-          sed -n '5030,5048p' lib/browser/run.js
+          echo "=== core.c scatter & translate ==="
+          grep -n -A 15 'EXPORT("scatter")' lib/process/core.c
+          echo "=== process-worker.js 221-310 ==="
+          sed -n '221,310p' lib/browser/process-worker.js
