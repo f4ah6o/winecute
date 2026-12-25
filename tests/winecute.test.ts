@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parsePe32Plus, PeParseError } from "../src/pe/parser.ts";
@@ -231,18 +231,32 @@ test("trace distinguishes WINE_NOT_FOUND, NON_ZERO_EXIT, PARTIAL_LOG, static-onl
     assert.equal(existsSync(outPath), false);
 
     // 2. Non-zero exit from runner returns NON_ZERO_EXIT
-    const nzRes = runPeTrace(pePath, rtDir, ["-c", "exit 7"], { wineBin: "/bin/sh" });
+    const nzRunner = path.join(tmp, "runner_nz.sh");
+    writeFileSync(nzRunner, "#!/bin/sh\nexit 7\n");
+    chmodSync(nzRunner, 0o755);
+    const nzRes = runPeTrace(pePath, rtDir, [], { wineBin: nzRunner });
     assert.equal(nzRes.ok, false);
     assert.equal(nzRes.failureCode, "NON_ZERO_EXIT");
 
     // 3. Exit 0 without completion marker when required returns PARTIAL_LOG
-    const partialRes = runPeTrace(pePath, rtDir, ["-c", "echo PARTIAL_ONLY"], {
-      wineBin: "/bin/sh",
+    const partialRunner = path.join(tmp, "runner_partial.sh");
+    writeFileSync(partialRunner, "#!/bin/sh\necho PARTIAL_ONLY\nexit 0\n");
+    chmodSync(partialRunner, 0o755);
+    const partialRes = runPeTrace(pePath, rtDir, [], {
+      wineBin: partialRunner,
       requireDoneMarker: true,
     });
     assert.equal(partialRes.ok, false);
     assert.equal(partialRes.failureCode, "PARTIAL_LOG");
     assert.equal(partialRes.header.runtimeUsageProven, false);
+
+    // 3b. Timeout returns TIMEOUT
+    const slowRunner = path.join(tmp, "runner_slow.sh");
+    writeFileSync(slowRunner, "#!/bin/sh\nsleep 2\n");
+    chmodSync(slowRunner, 0o755);
+    const toRes = runPeTrace(pePath, rtDir, [], { wineBin: slowRunner, timeoutMs: 100 });
+    assert.equal(toRes.ok, false);
+    assert.equal(toRes.failureCode, "TIMEOUT");
 
     // 4. Explicit --static-only succeeds with mode="static_only" and is rejected by planner
     const staticExit = await runCli([
