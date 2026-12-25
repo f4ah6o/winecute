@@ -7,14 +7,14 @@ jobs:
   inspect:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect scatter in lib/process and process-worker.js 221-310
+      - name: Inspect run.js top and bottom
         run: |
           mkdir -p /tmp/ex && cd /tmp/ex
           git init -q
           git remote add origin https://github.com/disjukr/execute.git
           git fetch --depth 1 origin ec784aa5e7c993f341788901a544722d76882db2
           git checkout -q FETCH_HEAD
-          echo "=== scatter in lib/process ==="
-          grep -rn -A 12 'scatter' lib/process/*.c | head -n 40 || true
-          echo "=== process-worker.js 221-310 ==="
-          sed -n '221,310p' lib/browser/process-worker.js
+          echo "=== run.js 1-35 ==="
+          sed -n '1,35p' lib/browser/run.js
+          echo "=== run.js tail 35 ==="
+          tail -n 35 lib/browser/run.js
