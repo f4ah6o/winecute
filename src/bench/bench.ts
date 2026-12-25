@@ -157,10 +157,10 @@ export function runBenchSuite(config: BenchConfig): BenchReport {
           totalTransferBytes = mode === "warm" && t > 0 ? 0 : stats.totalTransferBytes;
           fallbackToFullCount = stats.fallbackToFullCount;
         } else {
-          // Upstream standard delivery fetches full runtime upfront on cold start
+          // Upstream standard delivery fetches the full unspecialized runtime upfront on cold start
           const adapter = new SpecializedDeliveryAdapter(config.fullRuntimeDir, null);
           if (mode === "cold" || t === 0) {
-            adapter.prefetchEager();
+            adapter.prefetchAll();
             const stats = adapter.getStats();
             initialTransferBytes = stats.initialTransferBytes;
             totalTransferBytes = stats.totalTransferBytes;

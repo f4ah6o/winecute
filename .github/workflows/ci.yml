@@ -60,7 +60,7 @@ jobs:
             fi
           done
           # Include real extra Wine DLLs from system installation to measure realistic specialization
-          for extra in user32.dll gdi32.dll advapi32.dll shell32.dll ole32.dll comctl32.dll; do
+          for extra in user32.dll gdi32.dll advapi32.dll shell32.dll ole32.dll comctl32.dll winmm.dll d3d11.dll opengl32.dll ws2_32.dll crypt32.dll winhttp.dll; do
             src=$(find /usr/lib/x86_64-linux-gnu/wine/x86_64-windows -iname "$extra" 2>/dev/null | head -n 1 || true)
             if [ -n "$src" ]; then
               cp "$src" "/tmp/runtime_sample/system32/$extra"

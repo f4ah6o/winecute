@@ -136,6 +136,17 @@ export class SpecializedDeliveryAdapter {
     }
   }
 
+  /**
+   * Simulates unspecialized upstream delivery where every file in the full
+   * runtime bundle is transferred upfront before execution begins.
+   */
+  prefetchAll(): void {
+    for (const f of this.manifestByPath.values()) {
+      const bytes = this.fetchFile(f.relativePath, true);
+      this.initialTransferBytes += bytes.byteLength;
+    }
+  }
+
   fetchFile(relativePath: string, isInitial = false): Uint8Array {
     const safeRel = validateSafeRelativePath(relativePath);
     const cached = this.cache.get(safeRel);
