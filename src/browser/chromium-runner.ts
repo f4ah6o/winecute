@@ -6,7 +6,12 @@ import { performance } from "node:perf_hooks";
 import { sha256Bytes } from "../inventory/inventory.ts";
 import type { DeliveryPlanV1 } from "../plan/planner.ts";
 import { startDeliveryServer } from "./delivery-server.ts";
-import type { AssetProvenanceRecord, DeliveryMode, DeliveryServerOptions } from "./delivery-server.ts";
+import type {
+  AssetProvenanceRecord,
+  DeliveryMode,
+  DeliveryServerOptions,
+  RunningDeliveryServer,
+} from "./delivery-server.ts";
 import {
   judgeNegativeTest,
   judgeNormalTrial,
@@ -55,6 +60,9 @@ export interface ChromiumTrialResult {
   checksum: string | null;
   muldivCalls: number | null;
   muldivWasmCalls: number;
+  fixtureMulDivCalls: number;
+  internalMulDivCalls: number;
+  hookBound: boolean;
   doneMarkerSeen: boolean;
   deliveryPrepMs: number | null;
   firstResponseMs: number | null;
@@ -82,6 +90,27 @@ export interface ChromiumTrialResult {
   stdoutSnippet: string;
 }
 
+export interface ConditionSummaryStats {
+  count: number;
+  passCount: number;
+  failCount: number;
+  medianServerBodyBytes: number;
+  iqrServerBodyBytes: number;
+  medianBrowserEncodedBytes: number;
+  medianCachedRequests: number;
+  medianDeliveryPrepMs: number | null;
+  iqrDeliveryPrepMs: number | null;
+  medianFirstResponseMs: number | null;
+  iqrFirstResponseMs: number | null;
+  medianGuestDurationMs: number | null;
+  iqrGuestDurationMs: number | null;
+  medianTotalWallClockMs: number;
+  iqrTotalWallClockMs: number;
+  medianFixtureMulDivCalls: number;
+  medianInternalMulDivCalls: number;
+  checksums: string[];
+}
+
 export interface BrowserEvalReport {
   schemaVersion: 2;
   kind: "chromium_execute_smoke_ab" | "chromium_execute_integrated_abcd";
@@ -96,25 +125,34 @@ export interface BrowserEvalReport {
   warmups: Array<{ key: string; ok: boolean; error: string | null; cachedRequestsOnNext?: number }>;
   provenance: AssetProvenanceRecord[];
   trials: ChromiumTrialResult[];
-  summary: Record<
-    string,
-    {
-      count: number;
-      passCount: number;
-      failCount: number;
-      medianServerBodyBytes: number;
-      medianBrowserEncodedBytes: number;
-      medianCachedRequests: number;
-      medianDeliveryPrepMs: number | null;
-      medianFirstResponseMs: number | null;
-      medianGuestDurationMs: number | null;
-      medianTotalWallClockMs: number;
-      checksums: string[];
-    }
-  >;
+  summary: Record<string, ConditionSummaryStats>;
   negativeTests: NegativeTestJudgment[];
   scheduleReasons: string[];
   allPassed: boolean;
+}
+
+/**
+ * Constructs a minimal valid 0-import WebAssembly binary exporting
+ * `win32_mul_div(a: i32, b: i32, c: i32) -> i32` that returns `((a ^ b ^ c) + 1)`.
+ * Used ONLY in Negative Test #8 to prove that swapping the Wasm binary changes
+ * the guest's emitted CHECKSUM without any fault-delta hook in the distribution build.
+ */
+export function buildTestOnlyFaultDeltaMulDivWasm(): Buffer {
+  return Buffer.from([
+    // Magic + Version
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    // Type section (1): 1 func type (i32, i32, i32) -> i32
+    0x01, 0x08, 0x01, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f,
+    // Function section (3): 1 function of type 0
+    0x03, 0x02, 0x01, 0x00,
+    // Export section (7): export "win32_mul_div" -> func 0
+    0x07, 0x11, 0x01, 0x0d,
+    0x77, 0x69, 0x6e, 0x33, 0x32, 0x5f, 0x6d, 0x75, 0x6c, 0x5f, 0x64, 0x69, 0x76,
+    0x00, 0x00,
+    // Code section (10): (local.get 0 ^ local.get 1 ^ local.get 2) + 1
+    0x0a, 0x0f, 0x01, 0x0d, 0x00,
+    0x20, 0x00, 0x20, 0x01, 0x73, 0x20, 0x02, 0x73, 0x41, 0x01, 0x6a, 0x0b,
+  ]);
 }
 
 function safeRemoveDir(dir: string): void {
@@ -230,11 +268,26 @@ async function waitFor<T>(
   throw new Error(`Timed out after ${timeoutMs}ms`);
 }
 
+function quantile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  if (sorted.length === 1) return sorted[0]!;
+  const idx = (sorted.length - 1) * p;
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  const frac = idx - lo;
+  return sorted[lo]! * (1 - frac) + sorted[hi]! * frac;
+}
+
 function median(values: number[]): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+  return quantile(sorted, 0.5);
+}
+
+function iqr(values: number[]): number {
+  if (values.length < 2) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return quantile(sorted, 0.75) - quantile(sorted, 0.25);
 }
 
 interface CdpSession {
@@ -340,6 +393,7 @@ export async function runSingleChromiumTrial(params: {
   profileDir: string;
   oracle?: ReferenceOracle;
   expectedMuldivWasmCalls?: number;
+  expectHookBound?: boolean;
   timeoutMs?: number;
   summarizeServer: () => ChromiumTrialResult["serverTransfer"];
   resetServerLog: () => void;
@@ -411,7 +465,6 @@ export async function runSingleChromiumTrial(params: {
         const childSid = evParams.sessionId as string | undefined;
         if (childSid && !attachedSessions.has(childSid)) {
           attachedSessions.add(childSid);
-          // Pause-before-start guarantees Network.enable completes before any worker fetch fires
           void (async () => {
             try {
               await cdp?.send("Network.enable", {}, childSid);
@@ -508,6 +561,9 @@ export async function runSingleChromiumTrial(params: {
       totalPageMs: number | null;
       eagerDllCount: number;
       muldivWasmCalls: number;
+      fixtureMulDivCalls?: number;
+      internalMulDivCalls?: number;
+      hookBound?: boolean;
     }>(
       async () => {
         const evalRes = await cdp!.send("Runtime.evaluate", {
@@ -533,11 +589,10 @@ export async function runSingleChromiumTrial(params: {
     const cachedRequests = recordsList.filter((r) => r.fromDiskCache).length;
     const failedRequests = recordsList.filter((r) => r.failed).length;
     const allWorkerErrors = [...(pageResult.workerErrors ?? []), ...cdpWorkerErrors];
+    const fixtureMulDivCalls = pageResult.fixtureMulDivCalls ?? pageResult.muldivWasmCalls ?? 0;
+    const internalMulDivCalls = pageResult.internalMulDivCalls ?? 0;
+    const hookBound = Boolean(pageResult.hookBound);
 
-    // Reconcile server vs browser: on cold runs, browser captures every HTTP request across page + workers
-    // (note: Chromium CDP reports headers-only encodedDataLength for Worker main scripts such as server-worker.js,
-    // so serverTransfer.bytesSent is the authoritative body-only transfer metric and browserTransfer provides
-    // cross-check request count + disk-cache hit verification).
     const reconciledWithServer =
       params.cacheState === "warm"
         ? cachedRequests > 0 || recordsList.length >= serverTransfer.requests
@@ -557,8 +612,11 @@ export async function runSingleChromiumTrial(params: {
         failure: pageResult.failure,
         firstResponseMs: pageResult.firstResponseMs,
         serverTransfer,
-        muldivWasmCalls: pageResult.muldivWasmCalls ?? 0,
+        muldivWasmCalls: fixtureMulDivCalls,
         expectedMuldivWasmCalls: params.expectedMuldivWasmCalls ?? 0,
+        internalMulDivCalls,
+        hookBound,
+        expectHookBound: params.expectHookBound,
       },
       params.oracle,
     );
@@ -577,7 +635,10 @@ export async function runSingleChromiumTrial(params: {
       exitCode: pageResult.exitCode,
       checksum: judgment.parsed.checksum,
       muldivCalls: judgment.parsed.muldivCalls,
-      muldivWasmCalls: pageResult.muldivWasmCalls ?? 0,
+      muldivWasmCalls: fixtureMulDivCalls,
+      fixtureMulDivCalls,
+      internalMulDivCalls,
+      hookBound,
       doneMarkerSeen: judgment.parsed.doneMarkerCount === 1,
       deliveryPrepMs: pageResult.deliveryPrepMs,
       firstResponseMs: pageResult.firstResponseMs,
@@ -626,6 +687,9 @@ export async function runSingleChromiumTrial(params: {
       checksum: null,
       muldivCalls: null,
       muldivWasmCalls: 0,
+      fixtureMulDivCalls: 0,
+      internalMulDivCalls: 0,
+      hookBound: false,
       doneMarkerSeen: false,
       deliveryPrepMs: null,
       firstResponseMs: null,
@@ -680,13 +744,31 @@ const REQUIRED_DELIVERY_NEGATIVE_TESTS = [
   "branch_b_missing_dll_guest_loadlibrary_fail",
 ];
 
+const REQUIRED_WIN32_NEGATIVE_TESTS = [
+  "win32_disconnected_hook_fails_despite_matching_checksum",
+  "win32_fault_delta_wasm_changes_guest_checksum",
+  "win32_wasm_sha256_mismatch_rejects_before_launch",
+  "win32_precommit_fault_zero_delegations",
+];
+
+interface ConditionSpec {
+  name: string;
+  mode: DeliveryMode;
+  enableWin32MbtMulDiv: boolean;
+  expectedMuldivWasmCalls: number;
+  expectHookBound: boolean;
+}
+
 export async function runBrowserEvalSuite(options: {
   executeOutDir: string;
   probeExePath: string;
   probeHelperDllPath: string;
   probeBranchBDllPath?: string;
+  faultProbeExePath?: string;
   specializedDistDir: string;
   planPath?: string;
+  win32WasmPath?: string;
+  win32CapabilitiesPath?: string;
   seed?: number;
   iterations?: number;
   trialsCold?: number;
@@ -698,8 +780,61 @@ export async function runBrowserEvalSuite(options: {
   const { bin: chromeBin, version: chromeVersion } = findChromeBinary(options.chromeBin);
   const seed = options.seed ?? 42;
   const iterations = options.iterations ?? 100000;
-  const trialsCold = options.trialsCold ?? 3;
-  const trialsWarm = options.trialsWarm ?? 3;
+  const isIntegratedAbcd = Boolean(options.win32WasmPath && options.win32CapabilitiesPath);
+  const trialsCold = options.trialsCold ?? (isIntegratedAbcd ? 5 : 3);
+  const trialsWarm = options.trialsWarm ?? (isIntegratedAbcd ? 5 : 3);
+
+  const conditions: ConditionSpec[] = isIntegratedAbcd
+    ? [
+        {
+          name: "A_upstream_execute_standard",
+          mode: "full",
+          enableWin32MbtMulDiv: false,
+          expectedMuldivWasmCalls: 0,
+          expectHookBound: false,
+        },
+        {
+          name: "B_winecute_delivery",
+          mode: "specialized",
+          enableWin32MbtMulDiv: false,
+          expectedMuldivWasmCalls: 0,
+          expectHookBound: false,
+        },
+        {
+          name: "C_upstream_execute_plus_win32_mbt",
+          mode: "full",
+          enableWin32MbtMulDiv: true,
+          expectedMuldivWasmCalls: iterations,
+          expectHookBound: true,
+        },
+        {
+          name: "D_winecute_delivery_plus_win32_mbt",
+          mode: "specialized",
+          enableWin32MbtMulDiv: true,
+          expectedMuldivWasmCalls: iterations,
+          expectHookBound: true,
+        },
+      ]
+    : [
+        {
+          name: "A_upstream_execute_standard",
+          mode: "full",
+          enableWin32MbtMulDiv: false,
+          expectedMuldivWasmCalls: 0,
+          expectHookBound: false,
+        },
+        {
+          name: "B_winecute_delivery",
+          mode: "specialized",
+          enableWin32MbtMulDiv: false,
+          expectedMuldivWasmCalls: 0,
+          expectHookBound: false,
+        },
+      ];
+
+  const requiredNegativeTests = isIntegratedAbcd
+    ? [...REQUIRED_DELIVERY_NEGATIVE_TESTS, ...REQUIRED_WIN32_NEGATIVE_TESTS]
+    : REQUIRED_DELIVERY_NEGATIVE_TESTS;
 
   // 1. Establish independent host Wine reference oracles for branch "a" and branch "b" BEFORE Chromium
   const referenceOracles: Record<string, ReferenceOracle> = {};
@@ -730,14 +865,16 @@ export async function runBrowserEvalSuite(options: {
 
   // Enumerate expected planned trials up front (P0-A)
   const expectedTrialKeys: string[] = [];
-  for (const cond of ["A_upstream_execute_standard", "B_winecute_delivery"]) {
+  for (const cond of conditions) {
     for (let i = 1; i <= trialsCold; i++) {
-      expectedTrialKeys.push(`${cond}:cold:a:${i}`);
+      expectedTrialKeys.push(`${cond.name}:cold:a:${i}`);
     }
     for (let i = 1; i <= trialsWarm; i++) {
-      expectedTrialKeys.push(`${cond}:warm:a:${i}`);
+      expectedTrialKeys.push(`${cond.name}:warm:a:${i}`);
     }
   }
+
+  const reportKind = isIntegratedAbcd ? "chromium_execute_integrated_abcd" : "chromium_execute_smoke_ab";
 
   // Stop immediately if independent host reference oracle failed
   if (!oracleOk) {
@@ -746,15 +883,15 @@ export async function runBrowserEvalSuite(options: {
       actualTrialKeys: [],
       trialPassFlags: [],
       warmups: [],
-      requiredNegativeTestNames: REQUIRED_DELIVERY_NEGATIVE_TESTS,
+      requiredNegativeTestNames: requiredNegativeTests,
       negativeTests: [],
       skipNegativeTests: Boolean(options.skipNegativeTests),
-      isDiagnosticSubset: false,
+      isDiagnosticSubset: true,
       oracleOk: false,
     });
     return {
       schemaVersion: 2,
-      kind: "chromium_execute_smoke_ab",
+      kind: reportKind,
       integratedPassEligible: false,
       timestamp: new Date().toISOString(),
       chromeBin,
@@ -773,102 +910,155 @@ export async function runBrowserEvalSuite(options: {
     };
   }
 
-  const runCondition = async (
-    conditionName: string,
-    mode: DeliveryMode,
-    cacheState: "cold" | "warm",
-    count: number,
-  ): Promise<void> => {
-    const server = await startDeliveryServer({
-      mode,
-      executeOutDir: options.executeOutDir,
-      probeExePath: options.probeExePath,
-      probeHelperDllPath: options.probeHelperDllPath,
-      probeBranchBDllPath: options.probeBranchBDllPath,
-      specializedDistDir: mode === "specialized" ? options.specializedDistDir : undefined,
-      cacheControl: cacheState === "warm" ? "public, max-age=3600" : "no-store",
-    });
-
-    if (mode === "specialized" && provenance.length === 0) {
-      provenance = server.getProvenance();
-    }
-
-    const sharedWarmProfile =
-      cacheState === "warm" ? mkdtempSync(path.join(os.tmpdir(), `winecute-warm-${conditionName}-`)) : null;
-
+  // 2. Interleaved Cold Trials across all conditions (rotated order per round)
+  if (trialsCold > 0) {
+    const coldServers = new Map<string, RunningDeliveryServer>();
     try {
-      if (cacheState === "warm" && sharedWarmProfile) {
-        const warmupId = `warmup_${conditionName}`;
-        server.setTrialInput({ trialId: warmupId, seed, iterations, branch: "a" });
-        const { trial: warmRes } = await runSingleChromiumTrial({
-          trialId: warmupId,
-          chromeBin,
-          baseUrl: server.baseUrl,
-          condition: `${conditionName}_warmup`,
-          deliveryMode: mode,
-          cacheState: "warm",
-          branch: "a",
-          trialIndex: 0,
-          profileDir: sharedWarmProfile,
-          oracle: oracleA,
-          summarizeServer: server.summarizeTransfer,
-          resetServerLog: server.resetTransferLog,
+      for (const cond of conditions) {
+        const srv = await startDeliveryServer({
+          mode: cond.mode,
+          executeOutDir: options.executeOutDir,
+          probeExePath: options.probeExePath,
+          probeHelperDllPath: options.probeHelperDllPath,
+          probeBranchBDllPath: options.probeBranchBDllPath,
+          specializedDistDir: cond.mode === "specialized" ? options.specializedDistDir : undefined,
+          win32WasmPath: cond.enableWin32MbtMulDiv ? options.win32WasmPath : undefined,
+          win32CapabilitiesPath: cond.enableWin32MbtMulDiv ? options.win32CapabilitiesPath : undefined,
+          enableWin32MbtMulDiv: cond.enableWin32MbtMulDiv,
+          cacheControl: "no-store",
         });
-        warmups.push({
-          key: `${conditionName}:warm`,
-          ok: warmRes.ok,
-          error: warmRes.ok ? null : warmRes.judgmentReasons.join("; "),
-        });
-        if (!warmRes.ok) {
-          // Never reuse a failed warmup cache
-          return;
+        coldServers.set(cond.name, srv);
+        if (
+          (isIntegratedAbcd && cond.name === "D_winecute_delivery_plus_win32_mbt") ||
+          (!isIntegratedAbcd && cond.mode === "specialized")
+        ) {
+          provenance = srv.getProvenance();
         }
       }
 
-      for (let i = 1; i <= count; i++) {
-        const trialId = `${conditionName}_${cacheState}_a_${i}`;
-        server.setTrialInput({ trialId, seed, iterations, branch: "a" });
-        const profileDir =
-          cacheState === "warm" && sharedWarmProfile
-            ? sharedWarmProfile
-            : mkdtempSync(path.join(os.tmpdir(), `winecute-cold-${conditionName}-${i}-`));
-        try {
-          const { trial } = await runSingleChromiumTrial({
-            trialId,
-            chromeBin,
-            baseUrl: server.baseUrl,
-            condition: conditionName,
-            deliveryMode: mode,
-            cacheState,
-            branch: "a",
-            trialIndex: i,
-            profileDir,
-            oracle: oracleA,
-            summarizeServer: server.summarizeTransfer,
-            resetServerLog: server.resetTransferLog,
-          });
-          trials.push(trial);
-        } finally {
-          if (cacheState === "cold") {
+      for (let round = 1; round <= trialsCold; round++) {
+        for (let offset = 0; offset < conditions.length; offset++) {
+          const cond = conditions[(round - 1 + offset) % conditions.length]!;
+          const srv = coldServers.get(cond.name)!;
+          const trialId = `${cond.name}_cold_a_${round}`;
+          srv.setTrialInput({ trialId, seed, iterations, branch: "a" });
+          const profileDir = mkdtempSync(path.join(os.tmpdir(), `winecute-cold-${cond.name}-${round}-`));
+          try {
+            const { trial } = await runSingleChromiumTrial({
+              trialId,
+              chromeBin,
+              baseUrl: srv.baseUrl,
+              condition: cond.name,
+              deliveryMode: cond.mode,
+              cacheState: "cold",
+              branch: "a",
+              trialIndex: round,
+              profileDir,
+              oracle: oracleA,
+              expectedMuldivWasmCalls: cond.expectedMuldivWasmCalls,
+              expectHookBound: cond.expectHookBound,
+              summarizeServer: srv.summarizeTransfer,
+              resetServerLog: srv.resetTransferLog,
+            });
+            trials.push(trial);
+          } finally {
             safeRemoveDir(profileDir);
           }
         }
       }
     } finally {
-      await server.close();
-      if (sharedWarmProfile) {
-        safeRemoveDir(sharedWarmProfile);
+      for (const srv of coldServers.values()) {
+        await srv.close();
       }
     }
-  };
-
-  await runCondition("A_upstream_execute_standard", "full", "cold", trialsCold);
-  if (trialsWarm > 0) {
-    await runCondition("A_upstream_execute_standard", "full", "warm", trialsWarm);
   }
-  await runCondition("B_winecute_delivery", "specialized", "cold", trialsCold);
+
+  // 3. Interleaved Warm Trials across all conditions (isolated persistent profile per condition)
   if (trialsWarm > 0) {
-    await runCondition("B_winecute_delivery", "specialized", "warm", trialsWarm);
+    const warmServers = new Map<string, RunningDeliveryServer>();
+    const warmProfiles = new Map<string, string>();
+    const warmupPassed = new Map<string, boolean>();
+    try {
+      for (const cond of conditions) {
+        const srv = await startDeliveryServer({
+          mode: cond.mode,
+          executeOutDir: options.executeOutDir,
+          probeExePath: options.probeExePath,
+          probeHelperDllPath: options.probeHelperDllPath,
+          probeBranchBDllPath: options.probeBranchBDllPath,
+          specializedDistDir: cond.mode === "specialized" ? options.specializedDistDir : undefined,
+          win32WasmPath: cond.enableWin32MbtMulDiv ? options.win32WasmPath : undefined,
+          win32CapabilitiesPath: cond.enableWin32MbtMulDiv ? options.win32CapabilitiesPath : undefined,
+          enableWin32MbtMulDiv: cond.enableWin32MbtMulDiv,
+          cacheControl: "public, max-age=3600",
+        });
+        const prof = mkdtempSync(path.join(os.tmpdir(), `winecute-warm-${cond.name}-`));
+        warmServers.set(cond.name, srv);
+        warmProfiles.set(cond.name, prof);
+
+        const warmupId = `warmup_${cond.name}`;
+        srv.setTrialInput({ trialId: warmupId, seed, iterations, branch: "a" });
+        const { trial: warmRes } = await runSingleChromiumTrial({
+          trialId: warmupId,
+          chromeBin,
+          baseUrl: srv.baseUrl,
+          condition: `${cond.name}_warmup`,
+          deliveryMode: cond.mode,
+          cacheState: "warm",
+          branch: "a",
+          trialIndex: 0,
+          profileDir: prof,
+          oracle: oracleA,
+          expectedMuldivWasmCalls: cond.expectedMuldivWasmCalls,
+          expectHookBound: cond.expectHookBound,
+          summarizeServer: srv.summarizeTransfer,
+          resetServerLog: srv.resetTransferLog,
+        });
+        warmupPassed.set(cond.name, warmRes.ok);
+        warmups.push({
+          key: `${cond.name}:warm`,
+          ok: warmRes.ok,
+          error: warmRes.ok ? null : warmRes.judgmentReasons.join("; "),
+        });
+      }
+
+      for (let round = 1; round <= trialsWarm; round++) {
+        for (let offset = 0; offset < conditions.length; offset++) {
+          const cond = conditions[(round - 1 + offset) % conditions.length]!;
+          if (!warmupPassed.get(cond.name)) {
+            continue;
+          }
+          const srv = warmServers.get(cond.name)!;
+          const prof = warmProfiles.get(cond.name)!;
+          const trialId = `${cond.name}_warm_a_${round}`;
+          srv.setTrialInput({ trialId, seed, iterations, branch: "a" });
+          const { trial } = await runSingleChromiumTrial({
+            trialId,
+            chromeBin,
+            baseUrl: srv.baseUrl,
+            condition: cond.name,
+            deliveryMode: cond.mode,
+            cacheState: "warm",
+            branch: "a",
+            trialIndex: round,
+            profileDir: prof,
+            oracle: oracleA,
+            expectedMuldivWasmCalls: cond.expectedMuldivWasmCalls,
+            expectHookBound: cond.expectHookBound,
+            summarizeServer: srv.summarizeTransfer,
+            resetServerLog: srv.resetTransferLog,
+          });
+          trials.push(trial);
+        }
+      }
+    } finally {
+      for (const srv of warmServers.values()) {
+        await srv.close();
+      }
+      for (const prof of warmProfiles.values()) {
+        safeRemoveDir(prof);
+      }
+    }
   }
 
   const conditionAPassed =
@@ -885,7 +1075,6 @@ export async function runBrowserEvalSuite(options: {
       }
     }
   } else {
-    // Fallback check against manifest.v1.json: d3d9.dll is not in packed manifest
     const manifestPath = path.join(options.specializedDistDir, "manifest.v1.json");
     if (existsSync(manifestPath)) {
       const m = JSON.parse(readFileSync(manifestPath, "utf8")) as { files: Array<{ relativePath: string }> };
@@ -896,7 +1085,7 @@ export async function runBrowserEvalSuite(options: {
     }
   }
 
-  // Section 6 & Round 3 P0-B / P1 Negative Tests
+  // 4. Negative Tests (6 delivery/branch + 4 Win32 Wasm replacement in integrated-abcd mode)
   if (!options.skipNegativeTests) {
     const runNegativeCase = async (
       spec: NegativeTestExpectation,
@@ -904,7 +1093,9 @@ export async function runBrowserEvalSuite(options: {
       branch: "a" | "b",
       extra?: {
         diagnosticUrl?: string;
-        oracleForSuccess?: ReferenceOracle;
+        oracleForTrial?: ReferenceOracle;
+        expectedMuldivWasmCalls?: number;
+        expectHookBound?: boolean;
         branchASucceeded?: boolean;
         branchBSucceededOnNormal?: boolean;
       },
@@ -926,7 +1117,9 @@ export async function runBrowserEvalSuite(options: {
           branch,
           trialIndex: 1,
           profileDir,
-          oracle: extra?.oracleForSuccess,
+          oracle: extra?.oracleForTrial,
+          expectedMuldivWasmCalls: extra?.expectedMuldivWasmCalls,
+          expectHookBound: extra?.expectHookBound,
           summarizeServer: server.summarizeTransfer,
           resetServerLog: server.resetTransferLog,
         });
@@ -934,7 +1127,6 @@ export async function runBrowserEvalSuite(options: {
         let diagnosticProbeStatus: number | null = null;
         let diagnosticProbePolicy: string | null = null;
         if (extra?.diagnosticUrl) {
-          // Issue diagnostic 404 probe AFTER guest trial completes so it is excluded from guest transfer bytes
           const res = await fetch(`${server.baseUrl}${extra.diagnosticUrl}`);
           diagnosticProbeStatus = res.status;
           diagnosticProbePolicy = res.headers.get("x-winecute-policy");
@@ -956,6 +1148,10 @@ export async function runBrowserEvalSuite(options: {
           diagnosticProbePolicy,
           branchASucceeded: extra?.branchASucceeded,
           branchBSucceededOnNormal: extra?.branchBSucceededOnNormal,
+          fixtureMulDivCalls: trial.fixtureMulDivCalls,
+          internalMulDivCalls: trial.internalMulDivCalls,
+          hookBound: trial.hookBound,
+          normalTrialReasons: trial.judgmentReasons,
         });
         negativeTests.push(judged);
       } finally {
@@ -964,7 +1160,7 @@ export async function runBrowserEvalSuite(options: {
       }
     };
 
-    // 1. Missing required kernelbase.dll -> 404 on /assets/kernelbase.dll, delivery rejected before launch
+    // 1. Missing required kernelbase.dll
     await runNegativeCase(
       {
         name: "missing_required_kernelbase_dll",
@@ -987,7 +1183,7 @@ export async function runBrowserEvalSuite(options: {
       "a",
     );
 
-    // 2. Missing required probe_helper.dll from HTTP delivery -> 404 on /probe_helper.dll
+    // 2. Missing required probe_helper.dll
     await runNegativeCase(
       {
         name: "missing_required_probe_helper_dll",
@@ -1009,7 +1205,7 @@ export async function runBrowserEvalSuite(options: {
       "a",
     );
 
-    // 3. Corrupted kernelbase.dll -> HTTP 200 + HASH_MISMATCH (404 MUST fail)
+    // 3. Corrupted kernelbase.dll -> HTTP 200 + HASH_MISMATCH
     await runNegativeCase(
       {
         name: "corrupted_kernelbase_dll_hash_mismatch",
@@ -1072,18 +1268,14 @@ export async function runBrowserEvalSuite(options: {
       "a",
       {
         diagnosticUrl: "/assets/d3d9.dll",
-        oracleForSuccess: oracleA,
+        oracleForTrial: oracleA,
       },
     );
 
-    // 6. P1 Branch-B-only DLL guest LoadLibrary test:
-    //    (a) Omit probe_branch_b.dll from guest FS ONLY -> branch "a" succeeds (control)
-    //    (b) Normal Condition B with probe_branch_b.dll present -> branch "b" succeeds matching oracleB
-    //    (c) Omit probe_branch_b.dll from guest FS ONLY -> branch "b" fails inside guest (exit 6 + LoadLibrary error)
+    // 6. Branch-B-only DLL guest LoadLibrary test
     let branchASucceeded = false;
     let branchBSucceededOnNormal = false;
     {
-      // Control 6a: branch a with probe_branch_b.dll omitted from guest FS
       const srvA = await startDeliveryServer({
         mode: "specialized",
         executeOutDir: options.executeOutDir,
@@ -1116,7 +1308,6 @@ export async function runBrowserEvalSuite(options: {
         safeRemoveDir(profA);
       }
 
-      // Control 6b: branch b with probe_branch_b.dll present
       const srvB = await startDeliveryServer({
         mode: "specialized",
         executeOutDir: options.executeOutDir,
@@ -1170,9 +1361,133 @@ export async function runBrowserEvalSuite(options: {
       "b",
       { branchASucceeded, branchBSucceededOnNormal },
     );
+
+    // Section 5 Win32 Wasm Replacement Negative Tests (only in integrated-abcd mode)
+    if (isIntegratedAbcd) {
+      // 7. Disconnected hook -> guest succeeds with matching checksum, 0 replaced calls -> MUST FAIL
+      await runNegativeCase(
+        {
+          name: "win32_disconnected_hook_fails_despite_matching_checksum",
+          expectSuccess: false,
+          expectedExactFixtureMulDivCalls: 0,
+          expectedMaxTotalMulDivCalls: 0,
+          requireNormalTrialReasonPrefix: "MULDIV_WASM_CALLS_MISMATCH",
+        },
+        {
+          mode: "specialized",
+          executeOutDir: options.executeOutDir,
+          probeExePath: options.probeExePath,
+          probeHelperDllPath: options.probeHelperDllPath,
+          probeBranchBDllPath: options.probeBranchBDllPath,
+          specializedDistDir: options.specializedDistDir,
+          enableWin32MbtMulDiv: false,
+        },
+        "a",
+        {
+          oracleForTrial: oracleA,
+          expectedMuldivWasmCalls: iterations,
+          expectHookBound: true,
+        },
+      );
+
+      // 8. Test-only +1 delta Wasm binary (no fault-delta hook in distribution build) -> guest CHECKSUM changes -> MUST FAIL
+      await runNegativeCase(
+        {
+          name: "win32_fault_delta_wasm_changes_guest_checksum",
+          expectSuccess: false,
+          expectedExactFixtureMulDivCalls: iterations,
+          requireHookBound: true,
+          requireNormalTrialReasonPrefix: "CHECKSUM_MISMATCH",
+        },
+        {
+          mode: "specialized",
+          executeOutDir: options.executeOutDir,
+          probeExePath: options.probeExePath,
+          probeHelperDllPath: options.probeHelperDllPath,
+          probeBranchBDllPath: options.probeBranchBDllPath,
+          specializedDistDir: options.specializedDistDir,
+          win32WasmBytesOverride: buildTestOnlyFaultDeltaMulDivWasm(),
+          win32CapabilitiesPath: options.win32CapabilitiesPath,
+          enableWin32MbtMulDiv: true,
+        },
+        "a",
+        {
+          oracleForTrial: oracleA,
+          expectedMuldivWasmCalls: iterations,
+          expectHookBound: true,
+        },
+      );
+
+      // 9. Corrupted win32_mbt.wasm SHA-256 mismatch -> rejected before launch (0 calls)
+      await runNegativeCase(
+        {
+          name: "win32_wasm_sha256_mismatch_rejects_before_launch",
+          expectSuccess: false,
+          expectedPhase: "hash_verify",
+          expectedErrorCode: "HASH_MISMATCH",
+          expectedTargetUrl: "/win32_mbt.wasm",
+          expectedHttpStatus: 200,
+          expectedExactFixtureMulDivCalls: 0,
+          expectedMaxTotalMulDivCalls: 0,
+        },
+        {
+          mode: "specialized",
+          executeOutDir: options.executeOutDir,
+          probeExePath: options.probeExePath,
+          probeHelperDllPath: options.probeHelperDllPath,
+          probeBranchBDllPath: options.probeBranchBDllPath,
+          specializedDistDir: options.specializedDistDir,
+          win32WasmPath: options.win32WasmPath,
+          win32CapabilitiesPath: options.win32CapabilitiesPath,
+          enableWin32MbtMulDiv: true,
+          corruptAsset: "win32_mbt.wasm",
+        },
+        "a",
+      );
+
+      // 10. Pre-commit fault (RSP=0x1000 jump into kernelbase.dll!MulDiv) -> access violation + 0 delegations
+      if (options.faultProbeExePath && existsSync(options.faultProbeExePath)) {
+        await runNegativeCase(
+          {
+            name: "win32_precommit_fault_zero_delegations",
+            expectSuccess: false,
+            expectedPhase: "guest_exec",
+            expectedGuestExitCodeNonZero: true,
+            expectedGuestOutputSubstring: "WINECUTE_FAULT_PROBE_START",
+            forbidGuestOutputSubstring: "WINECUTE_FAULT_PROBE_UNEXPECTED_RETURN",
+            expectedExactFixtureMulDivCalls: 0,
+            expectedMaxTotalMulDivCalls: 0,
+            requireHookBound: true,
+          },
+          {
+            mode: "specialized",
+            executeOutDir: options.executeOutDir,
+            probeExePath: options.faultProbeExePath,
+            probeHelperDllPath: options.probeHelperDllPath,
+            probeBranchBDllPath: options.probeBranchBDllPath,
+            specializedDistDir: options.specializedDistDir,
+            win32WasmPath: options.win32WasmPath,
+            win32CapabilitiesPath: options.win32CapabilitiesPath,
+            enableWin32MbtMulDiv: true,
+          },
+          "a",
+        );
+      } else {
+        negativeTests.push({
+          name: "win32_precommit_fault_zero_delegations",
+          passed: false,
+          reasons: ["MISSING_FAULT_PROBE_EXE"],
+          phase: "setup",
+          errorCode: "MISSING_FAULT_PROBE_EXE",
+          targetUrl: null,
+          httpStatus: null,
+          trialId: "neg_win32_precommit_fault_zero_delegations",
+        });
+      }
+    }
   }
 
-  // Group summary
+  // 5. Group summary with Median + IQR + fail counts
   const summary: BrowserEvalReport["summary"] = {};
   const keys = Array.from(new Set(trials.map((t) => `${t.condition}:${t.cacheState}`)));
   for (const key of keys) {
@@ -1181,17 +1496,26 @@ export async function runBrowserEvalSuite(options: {
     const preps = passed.map((t) => t.deliveryPrepMs).filter((v): v is number => typeof v === "number");
     const firstResponses = passed.map((t) => t.firstResponseMs).filter((v): v is number => typeof v === "number");
     const guestDurations = passed.map((t) => t.guestDurationMs).filter((v): v is number => typeof v === "number");
+    const wallClocks = group.map((t) => t.totalWallClockMs);
+    const serverBytes = group.map((t) => t.serverTransfer.bytesSent);
     summary[key] = {
       count: group.length,
       passCount: passed.length,
       failCount: group.length - passed.length,
-      medianServerBodyBytes: median(group.map((t) => t.serverTransfer.bytesSent)),
+      medianServerBodyBytes: median(serverBytes),
+      iqrServerBodyBytes: iqr(serverBytes),
       medianBrowserEncodedBytes: median(group.map((t) => t.browserTransfer.encodedBytesWithHeaders)),
       medianCachedRequests: median(group.map((t) => t.browserTransfer.cachedRequests)),
       medianDeliveryPrepMs: preps.length > 0 ? median(preps) : null,
+      iqrDeliveryPrepMs: preps.length > 0 ? iqr(preps) : null,
       medianFirstResponseMs: firstResponses.length > 0 ? median(firstResponses) : null,
+      iqrFirstResponseMs: firstResponses.length > 0 ? iqr(firstResponses) : null,
       medianGuestDurationMs: guestDurations.length > 0 ? median(guestDurations) : null,
-      medianTotalWallClockMs: median(group.map((t) => t.totalWallClockMs)),
+      iqrGuestDurationMs: guestDurations.length > 0 ? iqr(guestDurations) : null,
+      medianTotalWallClockMs: median(wallClocks),
+      iqrTotalWallClockMs: iqr(wallClocks),
+      medianFixtureMulDivCalls: median(group.map((t) => t.fixtureMulDivCalls)),
+      medianInternalMulDivCalls: median(group.map((t) => t.internalMulDivCalls)),
       checksums: Array.from(new Set(passed.map((t) => t.checksum).filter((v): v is string => Boolean(v)))),
     };
   }
@@ -1201,16 +1525,16 @@ export async function runBrowserEvalSuite(options: {
     actualTrialKeys: trials.map((t) => `${t.condition}:${t.cacheState}:${t.branch}:${t.trialIndex}`),
     trialPassFlags: trials.map((t) => t.ok),
     warmups,
-    requiredNegativeTestNames: REQUIRED_DELIVERY_NEGATIVE_TESTS,
+    requiredNegativeTestNames: requiredNegativeTests,
     negativeTests,
     skipNegativeTests: Boolean(options.skipNegativeTests),
-    isDiagnosticSubset: trialsCold < 1,
+    isDiagnosticSubset: isIntegratedAbcd ? trialsCold < 5 || trialsWarm < 5 : trialsCold < 1,
     oracleOk,
   });
 
   return {
     schemaVersion: 2,
-    kind: "chromium_execute_smoke_ab",
+    kind: reportKind,
     integratedPassEligible: sched.integratedPassEligible,
     timestamp: new Date().toISOString(),
     chromeBin,

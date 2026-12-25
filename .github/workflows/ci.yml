@@ -54,12 +54,13 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq gcc-mingw-w64-x86-64 wine64
 
-      - name: Build custom x64 probe.exe, probe_helper.dll, and probe_branch_b.dll
+      - name: Build custom x64 probe.exe, probe_fault.exe, probe_helper.dll, and probe_branch_b.dll
         run: |
           x86_64-w64-mingw32-gcc -O2 -shared -Wall -Wextra fixtures/probe/helper.c -o fixtures/probe/probe_helper.dll
           x86_64-w64-mingw32-gcc -O2 -shared -Wall -Wextra fixtures/probe/branch_b.c -o fixtures/probe/probe_branch_b.dll
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe.c -o fixtures/probe/probe.exe -lkernel32
-          sha256sum fixtures/probe/probe.exe fixtures/probe/probe_helper.dll fixtures/probe/probe_branch_b.dll
+          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe_fault.c -o fixtures/probe/probe_fault.exe -lkernel32
+          sha256sum fixtures/probe/probe.exe fixtures/probe/probe_fault.exe fixtures/probe/probe_helper.dll fixtures/probe/probe_branch_b.dll
 
       - name: Verify README CLI pipeline and isolated diagnostics in clean checkout
         run: |
@@ -93,7 +94,7 @@ jobs:
     timeout-minutes: 45
     env:
       EXECUTE_PINNED_SHA: ec784aa5e7c993f341788901a544722d76882db2
-      EXECUTE_PATCH_TAG: unmodified
+      EXECUTE_PATCH_TAG: win32-mbt-muldiv-v1
     steps:
       - uses: actions/checkout@v4
 
@@ -102,19 +103,39 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Restore cached disjukr/execute source build
+      - name: Install MoonBit and build pinned f4ah6o/win32.mbt Wasm artifact
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.moon/bin:$PATH"
+          PINNED_SHA=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("win32-mbt.lock.json","utf8")).commitSha)')
+          echo "PINNED_WIN32_MBT_SHA=$PINNED_SHA"
+          git clone https://github.com/f4ah6o/win32.mbt.git /tmp/win32-mbt
+          git -C /tmp/win32-mbt checkout "$PINNED_SHA"
+          (cd /tmp/win32-mbt && moon build --target wasm --release)
+          WASM_PATH=$(find /tmp/win32-mbt/_build /tmp/win32-mbt/target -name "wasm_exports.wasm" 2>/dev/null | head -n 1)
+          test -n "$WASM_PATH"
+          echo "WIN32_WASM_PATH=$WASM_PATH" >> "$GITHUB_ENV"
+          echo "WIN32_CAPABILITIES_PATH=/tmp/win32-mbt/capabilities.v1.json" >> "$GITHUB_ENV"
+          echo "WIN32_MBT_COMMIT=$PINNED_SHA" >> "$GITHUB_ENV"
+          sha256sum "$WASM_PATH"
+
+      - name: Restore cached disjukr/execute patched source build
         id: cache-execute
         uses: actions/cache/restore@v4
         with:
           path: /tmp/execute-out
-          key: disjukr-execute-ubuntu24-${{ env.EXECUTE_PINNED_SHA }}-${{ env.EXECUTE_PATCH_TAG }}-v2
+          key: disjukr-execute-ubuntu24-${{ env.EXECUTE_PINNED_SHA }}-${{ env.EXECUTE_PATCH_TAG }}-${{ hashFiles('patches/execute-win32-mbt-muldiv.patch') }}
 
-      - name: Clone disjukr/execute at pinned SHA (read-only)
+      - name: Clone and patch disjukr/execute at pinned SHA (read-only)
         if: steps.cache-execute.outputs.cache-hit != 'true'
         run: |
           git clone https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
           git checkout "$EXECUTE_PINNED_SHA"
+          git apply --check "$GITHUB_WORKSPACE/patches/execute-win32-mbt-muldiv.patch"
+          git apply "$GITHUB_WORKSPACE/patches/execute-win32-mbt-muldiv.patch"
+          git diff --stat
           git submodule update --init --recursive --depth 1
 
       - name: Setup mise toolchain from disjukr/execute
@@ -123,7 +144,7 @@ jobs:
         with:
           working_directory: /tmp/disjukr-execute
 
-      - name: Build unmodified disjukr/execute from source
+      - name: Build patched disjukr/execute from source
         if: steps.cache-execute.outputs.cache-hit != 'true'
         run: |
           cd /tmp/disjukr-execute
@@ -137,7 +158,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: /tmp/execute-out
-          key: disjukr-execute-ubuntu24-${{ env.EXECUTE_PINNED_SHA }}-${{ env.EXECUTE_PATCH_TAG }}-v2
+          key: disjukr-execute-ubuntu24-${{ env.EXECUTE_PINNED_SHA }}-${{ env.EXECUTE_PATCH_TAG }}-${{ hashFiles('patches/execute-win32-mbt-muldiv.patch') }}
 
       - name: Install MinGW-w64 and Wine64
         run: |
@@ -148,12 +169,13 @@ jobs:
           "$WINE_BIN" --version
           google-chrome --version
 
-      - name: Build custom x64 probe.exe, probe_helper.dll, and probe_branch_b.dll
+      - name: Build custom x64 probe.exe, probe_fault.exe, probe_helper.dll, and probe_branch_b.dll
         run: |
           x86_64-w64-mingw32-gcc -O2 -shared -Wall -Wextra fixtures/probe/helper.c -o fixtures/probe/probe_helper.dll
           x86_64-w64-mingw32-gcc -O2 -shared -Wall -Wextra fixtures/probe/branch_b.c -o fixtures/probe/probe_branch_b.dll
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe.c -o fixtures/probe/probe.exe -lkernel32
-          sha256sum fixtures/probe/probe.exe fixtures/probe/probe_helper.dll fixtures/probe/probe_branch_b.dll
+          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe_fault.c -o fixtures/probe/probe_fault.exe -lkernel32
+          sha256sum fixtures/probe/probe.exe fixtures/probe/probe_fault.exe fixtures/probe/probe_helper.dll fixtures/probe/probe_branch_b.dll
 
       - name: Run winecute pipeline on real disjukr/execute assets
         run: |
@@ -165,13 +187,13 @@ jobs:
             --inventory /tmp/exec_inventory.json \
             --trace /tmp/exec_trace.jsonl \
             --profile online \
-            --runtime-revision "disjukr-execute-$EXECUTE_PINNED_SHA" \
+            --runtime-revision "disjukr-execute-$EXECUTE_PINNED_SHA-$EXECUTE_PATCH_TAG" \
             --exclude-unobserved-optional \
             --out /tmp/exec_plan_spec.json
           ./bin/winecute pack --plan /tmp/exec_plan_spec.json --runtime /tmp/execute-out/assets --out /tmp/dist_execute_spec
           ./bin/winecute verify /tmp/dist_execute_spec
 
-      - name: Run Chromium Execute smoke A/B + Section 6/P0/P1 delivery negative tests
+      - name: Run Chromium Execute integrated 40-trial A/B/C/D + 10 negative tests
         run: |
           set +e
           ./bin/winecute browser-eval \
@@ -179,11 +201,14 @@ jobs:
             --pe fixtures/probe/probe.exe \
             --helper-dll fixtures/probe/probe_helper.dll \
             --branch-b-dll fixtures/probe/probe_branch_b.dll \
+            --fault-pe fixtures/probe/probe_fault.exe \
             --dist-spec /tmp/dist_execute_spec \
             --plan /tmp/exec_plan_spec.json \
+            --win32-wasm "$WIN32_WASM_PATH" \
+            --win32-capabilities "$WIN32_CAPABILITIES_PATH" \
             --wine-bin "$WINE_BIN" \
-            --trials-cold 3 \
-            --trials-warm 3 \
+            --trials-cold 5 \
+            --trials-warm 5 \
             --out /tmp/browser_eval_report.json
           STATUS=$?
           set -e
@@ -192,15 +217,15 @@ jobs:
               const r = JSON.parse(require("fs").readFileSync("/tmp/browser_eval_report.json", "utf8"));
               console.log("=== REFERENCE ORACLES ===");
               console.log(JSON.stringify(r.referenceOracles, null, 2));
-              console.log("=== CHROMIUM EXECUTE SMOKE A/B SUMMARY ===");
+              console.log("=== CHROMIUM EXECUTE INTEGRATED A/B/C/D SUMMARY ===");
               console.log(JSON.stringify(r.summary, null, 2));
               console.log("=== WARMUPS ===");
               console.log(JSON.stringify(r.warmups, null, 2));
-              console.log("=== DELIVERY NEGATIVE TESTS ===");
+              console.log("=== ALL 10 NEGATIVE TESTS ===");
               console.log(JSON.stringify(r.negativeTests, null, 2));
               console.log("=== SCHEDULE REASONS ===");
               console.log(JSON.stringify(r.scheduleReasons, null, 2));
-              console.log("ALL_PASSED:", r.allPassed, "INTEGRATED_ELIGIBLE:", r.integratedPassEligible);
+              console.log("KIND:", r.kind, "TRIALS:", r.trials.length, "ALL_PASSED:", r.allPassed, "INTEGRATED_ELIGIBLE:", r.integratedPassEligible);
             '
           fi
           exit "$STATUS"
@@ -209,7 +234,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: chromium-execute-delivery-ab-artifacts
+          name: chromium-execute-integrated-abcd-artifacts
           path: |
             /tmp/browser_eval_report.json
             /tmp/exec_plan_spec.json

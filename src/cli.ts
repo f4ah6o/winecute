@@ -50,7 +50,7 @@ export async function main(args: string[]): Promise<number> {
         "  winecute pack --plan <plan.json> --runtime <runtimeDir> --out <distDir>",
         "  winecute verify <distDir>",
         "  winecute bench --diagnostic <native-wine-reference|wasm-replay|delivery-simulation> --fixture <name> --pe <pe.exe> --out <diag.json>",
-        "  winecute browser-eval --execute-out <dir> --pe <probe.exe> --helper-dll <probe_helper.dll> --dist-spec <distDir> --out <report.json> [--trials-cold <n>] [--trials-warm <n>]",
+        "  winecute browser-eval --execute-out <dir> --pe <probe.exe> --helper-dll <probe_helper.dll> --dist-spec <distDir> --out <report.json> [--branch-b-dll <dll>] [--fault-pe <probe_fault.exe>] [--win32-wasm <wasm>] [--win32-capabilities <json>] [--trials-cold <n>] [--trials-warm <n>]",
       ].join("\n"),
     );
     return 0;
@@ -238,15 +238,18 @@ export async function main(args: string[]): Promise<number> {
       const probeExePath = getFlag(args, "--pe");
       const probeHelperDllPath = getFlag(args, "--helper-dll");
       const probeBranchBDllPath = getFlag(args, "--branch-b-dll");
+      const faultProbeExePath = getFlag(args, "--fault-pe");
       const specializedDistDir = getFlag(args, "--dist-spec");
       const planPath = getFlag(args, "--plan");
+      const win32WasmPath = getFlag(args, "--win32-wasm");
+      const win32CapabilitiesPath = getFlag(args, "--win32-capabilities");
       if (!executeOutDir || !probeExePath || !probeHelperDllPath || !specializedDistDir) {
         throw new Error(
           "Missing required flags: --execute-out, --pe, --helper-dll, --dist-spec",
         );
       }
-      const trialsCold = Number(getFlag(args, "--trials-cold") ?? "3");
-      const trialsWarm = Number(getFlag(args, "--trials-warm") ?? "3");
+      const trialsCold = getFlag(args, "--trials-cold") ? Number(getFlag(args, "--trials-cold")) : undefined;
+      const trialsWarm = getFlag(args, "--trials-warm") ? Number(getFlag(args, "--trials-warm")) : undefined;
       const chromeBin = getFlag(args, "--chrome-bin");
       const wineBin = getFlag(args, "--wine-bin");
       const skipNegativeTests = hasFlag(args, "--skip-negative-tests");
@@ -255,8 +258,11 @@ export async function main(args: string[]): Promise<number> {
         probeExePath,
         probeHelperDllPath,
         probeBranchBDllPath,
+        faultProbeExePath,
         specializedDistDir,
         planPath,
+        win32WasmPath,
+        win32CapabilitiesPath,
         trialsCold,
         trialsWarm,
         chromeBin,
