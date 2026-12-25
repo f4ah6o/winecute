@@ -7,9 +7,11 @@ import { generatePlanV1, serializeCanonicalJson } from "./plan/planner.ts";
 import { packFromPlan } from "./pack/packer.ts";
 import { verifyPackedDir } from "./verify/verifier.ts";
 import { runBenchSuite } from "./bench/bench.ts";
+import type { BenchConditionId } from "./bench/bench.ts";
+import { loadAndValidateCapabilities, validateEnabledCapabilities } from "./win32/bridge.ts";
 import type { Pe32PlusInfo } from "./pe/parser.ts";
 import type { RuntimeInventory } from "./inventory/inventory.ts";
-import type { DeliveryPlanV1, PlanProfile } from "./plan/planner.ts";
+import type { CapabilityUsage, DeliveryPlanV1, PlanProfile } from "./plan/planner.ts";
 
 function getFlag(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -93,8 +95,25 @@ export async function main(args: string[]): Promise<number> {
       const profile = (getFlag(args, "--profile") ?? "online") as PlanProfile;
       const runtimeRevision = getFlag(args, "--runtime-revision") ?? "wine-system-unpinned";
       const excludeUnobservedOptional = hasFlag(args, "--exclude-unobserved-optional");
+      const win32CapabilitiesPath = getFlag(args, "--win32-capabilities");
+      const win32WasmPath = getFlag(args, "--win32-wasm");
+      const win32Commit = getFlag(args, "--win32-commit") ?? null;
+      const enableCapRaw = getFlag(args, "--enable-capability");
       if (!importsPath || !inventoryPath || !tracePath) {
         throw new Error("Missing required flags: --imports, --inventory, --trace");
+      }
+      let capabilities: CapabilityUsage | undefined;
+      if (win32CapabilitiesPath) {
+        const contract = loadAndValidateCapabilities(win32CapabilitiesPath);
+        const requested = enableCapRaw ? enableCapRaw.split(",").filter(Boolean) : [];
+        const validated = validateEnabledCapabilities(contract, requested);
+        const wasmSha256 = win32WasmPath ? sha256Bytes(new Uint8Array(readFileSync(win32WasmPath))) : null;
+        capabilities = {
+          contractVersion: contract.schemaVersion,
+          win32MbtCommit: win32Commit,
+          wasmSha256,
+          enabledCapabilities: validated.map((c) => c.id),
+        };
       }
       const importsDoc = JSON.parse(readFileSync(importsPath, "utf8")) as Pe32PlusInfo & { peSha256: string };
       const inventory = JSON.parse(readFileSync(inventoryPath, "utf8")) as RuntimeInventory;
@@ -104,6 +123,7 @@ export async function main(args: string[]): Promise<number> {
         targetPeSha256: importsDoc.peSha256,
         runtimeRevision,
         excludeUnobservedOptional,
+        capabilities,
       });
       writeOut(getFlag(args, "--out"), serializeCanonicalJson(plan));
       return 0;
@@ -142,13 +162,23 @@ export async function main(args: string[]): Promise<number> {
       const fullRuntimeDir = getFlag(args, "--runtime-full") ?? path.join("dist", `${fixtureName}-full`);
       const specializedDistDir = getFlag(args, "--runtime-spec") ?? path.join("dist", fixtureName);
       const trialsPerMode = Number(getFlag(args, "--trials") ?? "5");
-      const report = runBenchSuite({
+      const conditionsRaw = getFlag(args, "--conditions");
+      const conditions = (
+        conditionsRaw ? conditionsRaw.split(",").filter(Boolean) : ["A", "B"]
+      ) as BenchConditionId[];
+      const win32WasmPath = getFlag(args, "--win32-wasm");
+      const win32CapabilitiesPath = getFlag(args, "--win32-capabilities");
+      const win32MbtCommit = getFlag(args, "--win32-commit");
+      const report = await runBenchSuite({
         fixtureName,
         pePath,
         fullRuntimeDir,
         specializedDistDir,
         trialsPerMode,
-        conditions: ["A", "B"],
+        conditions,
+        win32WasmPath,
+        win32CapabilitiesPath,
+        win32MbtCommit,
       });
       writeOut(getFlag(args, "--out"), serializeCanonicalJson(report));
       const anyFail = report.trials.some((t) => t.status === "FAIL");

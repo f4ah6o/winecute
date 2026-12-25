@@ -9,6 +9,12 @@ import { buildRuntimeInventory, InventorySecurityError } from "../src/inventory/
 import { generatePlanV1, PlanGenerationError } from "../src/plan/planner.ts";
 import { packFromPlan } from "../src/pack/packer.ts";
 import { SpecializedDeliveryAdapter, verifyPackedDir } from "../src/verify/verifier.ts";
+import {
+  loadAndValidateCapabilities,
+  validateEnabledCapabilities,
+  Win32BridgeError,
+  Win32WasmBridge,
+} from "../src/win32/bridge.ts";
 
 /**
  * Constructs a minimal valid PE32+ AMD64 image in memory with configurable
@@ -282,4 +288,91 @@ test("double-pack into separate directories yields identical manifest SHA-256 an
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("win32.mbt capability contract allows opt-in pure MulDiv and rejects stateful APIs", () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "winecute-cap-"));
+  try {
+    const capPath = path.join(tmp, "capabilities.v1.json");
+    writeFileSync(
+      capPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        library: "f4ah6o/win32.mbt",
+        targetMachine: "AMD64",
+        wasmArtifact: {
+          target: "wasm",
+          relativePath: "_build/wasm/release/build/wasm_exports/wasm_exports.wasm",
+          importsRequired: [],
+        },
+        capabilities: [
+          {
+            id: "win32.kernel32.MulDiv.v1",
+            dll: "kernel32.dll",
+            forwardedFrom: ["kernelbase.dll"],
+            name: "MulDiv",
+            ordinal: null,
+            signature: "int32(int32, int32, int32)",
+            callingConvention: "win64",
+            wasmExport: "win32_mul_div",
+            conditions: { machine: "AMD64" },
+            stateDependency: "pure",
+            defaultEnabled: false,
+            optInRuntimeReplacement: true,
+            notes: "pure",
+          },
+          {
+            id: "win32.kernel32.GetTickCount64.v1",
+            dll: "kernel32.dll",
+            forwardedFrom: [],
+            name: "GetTickCount64",
+            ordinal: null,
+            signature: "uint64()",
+            callingConvention: "win64",
+            wasmExport: "win32_get_tick_count64",
+            conditions: { machine: "AMD64" },
+            stateDependency: "monotonic_clock",
+            defaultEnabled: false,
+            optInRuntimeReplacement: false,
+            notes: "stateful",
+          },
+        ],
+      }),
+    );
+
+    const contract = loadAndValidateCapabilities(capPath);
+    const enabled = validateEnabledCapabilities(contract, ["win32.kernel32.MulDiv.v1"]);
+    assert.equal(enabled.length, 1);
+    assert.equal(enabled[0]!.name, "MulDiv");
+
+    assert.throws(
+      () => validateEnabledCapabilities(contract, ["win32.kernel32.GetTickCount64.v1"]),
+      (err: unknown) => err instanceof Win32BridgeError && err.code === "STATEFUL_API_DISALLOWED",
+    );
+    assert.throws(
+      () => validateEnabledCapabilities(contract, ["win32.kernel32.NonExistent.v1"]),
+      (err: unknown) => err instanceof Win32BridgeError && err.code === "UNKNOWN_CAPABILITY",
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Win32WasmBridge executes real win32.mbt Wasm when provided via env", async (t) => {
+  const wasmPath = process.env.WINECUTE_TEST_WIN32_WASM;
+  const capPath = process.env.WINECUTE_TEST_WIN32_CAPABILITIES;
+  if (!wasmPath || !capPath) {
+    t.skip("WINECUTE_TEST_WIN32_WASM not set");
+    return;
+  }
+  const bridge = await Win32WasmBridge.load(wasmPath, capPath, ["win32.kernel32.MulDiv.v1"]);
+  assert.equal(bridge.enabledIds[0], "win32.kernel32.MulDiv.v1");
+  const r = bridge.callMulDiv("KERNEL32.DLL", 3, 5, 2);
+  assert.equal(r.handled, true);
+  assert.equal(r.value, 8);
+  const res = bridge.executeProbeWorkload(42, 50000, "a");
+  assert.equal(res.replacedApiCalls, 50000);
+  assert.equal(res.delegatedApiCalls, 2);
+  assert.equal(res.unsupportedApiCalls, 0);
+  assert.match(res.checksum, /^0x[0-9a-f]{8}$/);
 });

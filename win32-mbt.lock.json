@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "repository": "https://github.com/f4ah6o/win32.mbt",
+  "commitSha": "5fa6c4a7227930c503f9a7101636f0773d61c806",
+  "capabilitiesPath": "capabilities.v1.json",
+  "wasmRelativePath": "_build/wasm/release/build/wasm_exports/wasm_exports.wasm",
+  "defaultEnabledCapabilities": [],
+  "optInAllowedCapabilities": [
+    "win32.kernel32.MulDiv.v1"
+  ]
+}
