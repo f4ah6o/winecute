@@ -7,15 +7,13 @@ jobs:
   inspect-execute:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect onOutput and native PC binding
+      - name: Inspect write callback and builtin-leaf.h
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "=== launch.ts runProcessGroup ==="
-          grep -n -C 12 "runProcessGroup" lib/browser/launch.ts | head -n 60 || true
-          echo "=== process-group.js export & onOutput ==="
-          grep -n -C 10 "export.*runProcessGroup\|onOutput\|stdout\|console" lib/browser/process-group.js | head -n 80 || true
-          echo "=== core.c native_dxgk_feature_pc usage ==="
-          grep -n -C 12 "native_dxgk_feature_pc" lib/process/core.c | head -n 60 || true
-          echo "=== run.js bindNativeDxgkFeaturePC ==="
-          grep -n -C 15 "bindNativeDxgkFeaturePC" lib/browser/run.js | head -n 60 || true
+          echo "=== process-group.js write( calls ==="
+          grep -n -C 5 "write(" lib/browser/process-group.js | head -n 60 || true
+          echo "=== process-group.js options.write / output / console ==="
+          grep -n -C 5 "kind.*output\|kind.*stdout\|kind.*write\|kind.*console" lib/browser/process-group.js lib/browser/server-worker.js lib/browser/process-worker.js | head -n 60 || true
+          echo "=== builtin-leaf.h ==="
+          head -n 80 lib/process/builtin-leaf.h || true
