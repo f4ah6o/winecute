@@ -20,7 +20,13 @@ export interface HttpTransferRecord {
 
 export interface AssetProvenanceRecord {
   url: string;
-  sourceKind: "execute_root_harness" | "guest_pe" | "guest_app_dll" | "winecute_pack_manifest" | "full_baseline";
+  sourceKind:
+    | "execute_root_harness"
+    | "guest_pe"
+    | "guest_app_dll"
+    | "winecute_pack_manifest"
+    | "full_baseline"
+    | "win32_mbt_wasm";
   sha256: string;
   bytes: number;
 }
@@ -48,18 +54,22 @@ export interface DeliveryServerOptions {
    * - omitFromGuestFs: browser skips placing these DLLs into guest FS (tests guest LoadLibrary failure).
    * - corruptAsset: flips first byte on HTTP 200 response (tests SHA-256 verification).
    * - corruptManifest: serves invalid JSON on HTTP 200 for /manifest.v1.json.
+   * - corruptWin32Capabilities: serves invalid contract JSON on HTTP 200 for /win32_capabilities.json.
+   * - win32WasmBytesOverride: test-only replacement Wasm binary served ONLY during negative tests.
    */
   omitAssets?: string[];
   omitFromGuestFs?: string[];
   corruptAsset?: string;
   corruptManifest?: boolean;
+  corruptWin32Capabilities?: boolean;
   skipStartupVerify?: boolean;
   /**
-   * Optional win32.mbt Wasm artifact path and toggle (default OFF).
+   * Optional win32.mbt Wasm artifact path, contract path, and toggle (default OFF).
    */
   win32WasmPath?: string;
+  win32WasmBytesOverride?: Buffer;
+  win32CapabilitiesPath?: string;
   enableWin32MbtMulDiv?: boolean;
-  win32MbtMulDivFaultDelta?: number;
 }
 
 export interface RunningDeliveryServer {
@@ -120,6 +130,7 @@ function buildBrowserHtml(): string {
     let firstResponseMs = null;
     let deliveryPrepMs = null;
     let workerErrors = [];
+    let win32MbtStats = { fixtureMulDivCalls: 0, internalMulDivCalls: 0, hookBound: false };
 
     window.addEventListener("error", (ev) => {
       workerErrors.push("window.error:" + String(ev.message || ev.error || "unknown"));
@@ -170,6 +181,45 @@ function buildBrowserHtml(): string {
         }
       }
       return new Uint8Array(buf);
+    }
+
+    function validateWin32CapabilitiesContract(contract) {
+      if (!contract || contract.schemaVersion !== 1 || !Array.isArray(contract.capabilities)) {
+        throw new HarnessFailure(
+          "win32_contract",
+          "INVALID_WIN32_CAPABILITIES",
+          "/win32_capabilities.json",
+          200,
+          "Invalid win32.mbt capabilities schema",
+        );
+      }
+      if (!Array.isArray(contract.wasmArtifact?.importsRequired) || contract.wasmArtifact.importsRequired.length !== 0) {
+        throw new HarnessFailure(
+          "win32_contract",
+          "NON_ZERO_WASM_IMPORTS_CONTRACT",
+          "/win32_capabilities.json",
+          200,
+          "win32.mbt wasmArtifact.importsRequired must be empty",
+        );
+      }
+      const mulDivCap = contract.capabilities.find((c) => c && c.id === "win32.kernel32.MulDiv.v1");
+      if (
+        !mulDivCap ||
+        mulDivCap.stateDependency !== "pure" ||
+        mulDivCap.optInRuntimeReplacement !== true ||
+        mulDivCap.defaultEnabled !== false ||
+        mulDivCap.wasmExport !== "win32_mul_div" ||
+        mulDivCap.callingConvention !== "win64" ||
+        mulDivCap.conditions?.machine !== "AMD64"
+      ) {
+        throw new HarnessFailure(
+          "win32_contract",
+          "MULDIV_CONTRACT_MISMATCH",
+          "/win32_capabilities.json",
+          200,
+          "win32.kernel32.MulDiv.v1 contract validation failed",
+        );
+      }
     }
 
     async function run() {
@@ -268,9 +318,58 @@ function buildBrowserHtml(): string {
         return [baseName, bytes];
       });
 
-      const [coreAssets, dllEntries] = await Promise.all([
+      const win32Promise = cfg.enableWin32MbtMulDiv
+        ? (async () => {
+            const capBytes = await fetchStrict("/win32_capabilities.json", "win32_contract", undefined);
+            let contract;
+            try {
+              contract = JSON.parse(decoder.decode(capBytes));
+            } catch (err) {
+              throw new HarnessFailure(
+                "win32_contract",
+                "INVALID_WIN32_CAPABILITIES_JSON",
+                "/win32_capabilities.json",
+                200,
+                "Failed to parse /win32_capabilities.json: " + String(err),
+              );
+            }
+            validateWin32CapabilitiesContract(contract);
+            const wasmBytes = await fetchStrict("/win32_mbt.wasm", "asset_fetch", cfg.win32WasmSha256);
+            let mod;
+            try {
+              mod = await WebAssembly.compile(wasmBytes);
+            } catch (err) {
+              throw new HarnessFailure("wasm_compile", "WIN32_WASM_COMPILE_ERROR", "/win32_mbt.wasm", 200, String(err));
+            }
+            if (WebAssembly.Module.imports(mod).length !== 0) {
+              throw new HarnessFailure(
+                "win32_contract",
+                "NON_ZERO_WASM_IMPORTS",
+                "/win32_mbt.wasm",
+                200,
+                "win32_mbt.wasm requires non-zero imports",
+              );
+            }
+            const hasExport = WebAssembly.Module.exports(mod).some(
+              (e) => e.name === "win32_mul_div" && e.kind === "function",
+            );
+            if (!hasExport) {
+              throw new HarnessFailure(
+                "win32_contract",
+                "MISSING_WIN32_MULDIV_EXPORT",
+                "/win32_mbt.wasm",
+                200,
+                "win32_mbt.wasm missing win32_mul_div function export",
+              );
+            }
+            return mod;
+          })()
+        : Promise.resolve(null);
+
+      const [coreAssets, dllEntries, win32MbtModule] = await Promise.all([
         Promise.all(fetchPromises),
         Promise.all(dllPromises),
+        win32Promise,
       ]);
       const [processWasmBytes, probeBytes, helperBytes, branchBBytes] = coreAssets;
 
@@ -304,12 +403,16 @@ function buildBrowserHtml(): string {
       const runOptions = {
         baseURL: new URL("/assets/", document.baseURI),
       };
-      if (cfg.enableWin32MbtMulDiv) {
+      if (cfg.enableWin32MbtMulDiv && win32MbtModule) {
         runOptions.win32MbtMulDiv = true;
-        runOptions.win32MbtWasmUrl = new URL("/win32_mbt.wasm", document.baseURI).href;
-        if (typeof cfg.win32MbtMulDivFaultDelta === "number" && cfg.win32MbtMulDivFaultDelta !== 0) {
-          runOptions.win32MbtMulDivFaultDelta = cfg.win32MbtMulDivFaultDelta;
-        }
+        runOptions.win32MbtModule = win32MbtModule;
+        runOptions.onWin32MbtStats = (stats) => {
+          win32MbtStats = {
+            fixtureMulDivCalls: Number(stats.fixtureMulDivCalls || 0),
+            internalMulDivCalls: Number(stats.internalMulDivCalls || 0),
+            hookBound: Boolean(stats.hookBound),
+          };
+        };
       }
 
       const guestStart = performance.now();
@@ -360,13 +463,20 @@ function buildBrowserHtml(): string {
         totalPageMs: guestEnd - navStart,
         eagerDllCount: eagerDlls.length,
         eagerDlls,
-        muldivWasmCalls:
-          typeof globalThis.__WINECUTE_MULDIV_WASM_CALLS__ === "number"
-            ? globalThis.__WINECUTE_MULDIV_WASM_CALLS__
-            : 0,
+        muldivWasmCalls: win32MbtStats.fixtureMulDivCalls,
+        fixtureMulDivCalls: win32MbtStats.fixtureMulDivCalls,
+        internalMulDivCalls: win32MbtStats.internalMulDivCalls,
+        hookBound: win32MbtStats.hookBound,
       };
       window.__WINECUTE_RESULT__ = result;
-      statusEl.textContent = JSON.stringify({ ok: result.ok, exitCode, firstResponseMs });
+      statusEl.textContent = JSON.stringify({
+        ok: result.ok,
+        exitCode,
+        firstResponseMs,
+        fixtureMulDivCalls: win32MbtStats.fixtureMulDivCalls,
+        internalMulDivCalls: win32MbtStats.internalMulDivCalls,
+        hookBound: win32MbtStats.hookBound,
+      });
     }
 
     run().catch((err) => {
@@ -399,7 +509,10 @@ function buildBrowserHtml(): string {
         totalPageMs: now - navStart,
         eagerDllCount: 0,
         eagerDlls: [],
-        muldivWasmCalls: 0,
+        muldivWasmCalls: win32MbtStats.fixtureMulDivCalls,
+        fixtureMulDivCalls: win32MbtStats.fixtureMulDivCalls,
+        internalMulDivCalls: win32MbtStats.internalMulDivCalls,
+        hookBound: win32MbtStats.hookBound,
       };
       window.__WINECUTE_RESULT__ = result;
       statusEl.textContent = JSON.stringify({ ok: false, failure });
@@ -420,13 +533,19 @@ export async function startDeliveryServer(
   const probeBranchBBytes = options.probeBranchBDllPath
     ? readFileSync(path.resolve(options.probeBranchBDllPath))
     : null;
-  const win32WasmBytes = options.win32WasmPath
-    ? readFileSync(path.resolve(options.win32WasmPath))
+  const win32WasmBytes = options.win32WasmBytesOverride
+    ? options.win32WasmBytesOverride
+    : options.win32WasmPath
+      ? readFileSync(path.resolve(options.win32WasmPath))
+      : null;
+  const win32CapabilitiesRaw = options.win32CapabilitiesPath
+    ? readFileSync(path.resolve(options.win32CapabilitiesPath), "utf8")
     : null;
 
   const probeExeSha256 = sha256Bytes(probeExeBytes);
   const probeHelperSha256 = sha256Bytes(probeHelperBytes);
   const probeBranchBSha256 = probeBranchBBytes ? sha256Bytes(probeBranchBBytes) : undefined;
+  const win32WasmSha256 = win32WasmBytes ? sha256Bytes(win32WasmBytes) : undefined;
 
   let currentTrialInput = options.trialInput ?? {
     trialId: "default",
@@ -456,6 +575,14 @@ export async function startDeliveryServer(
       sourceKind: "guest_app_dll",
       sha256: probeBranchBSha256,
       bytes: probeBranchBBytes.byteLength,
+    });
+  }
+  if (win32WasmBytes && win32WasmSha256) {
+    provenance.push({
+      url: "/win32_mbt.wasm",
+      sourceKind: "win32_mbt_wasm",
+      sha256: win32WasmSha256,
+      bytes: win32WasmBytes.byteLength,
     });
   }
 
@@ -572,7 +699,7 @@ export async function startDeliveryServer(
           hasBranchBDll: Boolean(probeBranchBBytes),
           probeBranchBSha256,
           enableWin32MbtMulDiv: Boolean(options.enableWin32MbtMulDiv),
-          win32MbtMulDivFaultDelta: options.win32MbtMulDivFaultDelta ?? 0,
+          win32WasmSha256,
         }),
         "utf8",
       );
@@ -598,6 +725,25 @@ export async function startDeliveryServer(
         ? Buffer.from("{CORRUPT_MANIFEST_JSON", "utf8")
         : Buffer.from(manifestRaw, "utf8");
       sendResponse(req, res, 200, "application/json; charset=utf-8", body, "manifest");
+      return;
+    }
+
+    if (pathname === "/win32_capabilities.json") {
+      if (!win32CapabilitiesRaw || omitSet.has("win32_capabilities.json")) {
+        sendResponse(
+          req,
+          res,
+          404,
+          "text/plain; charset=utf-8",
+          Buffer.from("win32_capabilities.json unavailable"),
+          "excluded-404",
+        );
+        return;
+      }
+      const body = options.corruptWin32Capabilities
+        ? Buffer.from(JSON.stringify({ schemaVersion: 1, capabilities: [] }), "utf8")
+        : Buffer.from(win32CapabilitiesRaw, "utf8");
+      sendResponse(req, res, 200, "application/json; charset=utf-8", body, "win32-capabilities");
       return;
     }
 
@@ -726,7 +872,7 @@ export async function startDeliveryServer(
         return;
       }
 
-      // Condition A (unmodified upstream Execute full baseline assets)
+      // Condition A/C (upstream Execute full baseline assets)
       const fullPath = path.resolve(assetsRootAbs, relAsset);
       if (!fullPath.startsWith(assetsRootAbs + path.sep) || !existsSync(fullPath)) {
         sendResponse(req, res, 404, "text/plain; charset=utf-8", Buffer.from(`Not found: ${relAsset}`), "not-found-404");

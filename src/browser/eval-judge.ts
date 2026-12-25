@@ -17,6 +17,7 @@ export type FailurePhase =
   | "config_fetch"
   | "manifest_fetch"
   | "manifest_parse"
+  | "win32_contract"
   | "asset_fetch"
   | "hash_verify"
   | "wasm_compile"
@@ -69,6 +70,9 @@ export interface TrialJudgmentInput {
   };
   muldivWasmCalls: number;
   expectedMuldivWasmCalls: number;
+  internalMulDivCalls?: number;
+  hookBound?: boolean;
+  expectHookBound?: boolean;
 }
 
 export interface TrialJudgment {
@@ -85,10 +89,16 @@ export interface NegativeTestExpectation {
   expectedTargetUrl?: string;
   expectedHttpStatus?: number | null;
   expectedGuestExitCode?: number;
+  expectedGuestExitCodeNonZero?: boolean;
   expectedGuestOutputSubstring?: string;
+  forbidGuestOutputSubstring?: string;
   requireConditionAPassed?: boolean;
   requireExcludedInPlan?: string;
   requireDiagnostic404Url?: string;
+  expectedExactFixtureMulDivCalls?: number;
+  expectedMaxTotalMulDivCalls?: number;
+  requireHookBound?: boolean;
+  requireNormalTrialReasonPrefix?: string;
 }
 
 export interface NegativeTestObservation {
@@ -105,6 +115,10 @@ export interface NegativeTestObservation {
   diagnosticProbePolicy?: string | null;
   branchASucceeded?: boolean;
   branchBSucceededOnNormal?: boolean;
+  fixtureMulDivCalls?: number;
+  internalMulDivCalls?: number;
+  hookBound?: boolean;
+  normalTrialReasons?: string[];
 }
 
 export interface NegativeTestJudgment {
@@ -116,6 +130,9 @@ export interface NegativeTestJudgment {
   targetUrl: string | null;
   httpStatus: number | null;
   trialId: string;
+  fixtureMulDivCalls?: number;
+  internalMulDivCalls?: number;
+  hookBound?: boolean;
 }
 
 export interface ScheduleCheckInput {
@@ -272,6 +289,17 @@ export function judgeNormalTrial(
       `MULDIV_WASM_CALLS_MISMATCH:expected=${trial.expectedMuldivWasmCalls}:actual=${trial.muldivWasmCalls}`,
     );
   }
+  if (trial.expectHookBound === true && trial.hookBound !== true) {
+    reasons.push("HOOK_NOT_BOUND");
+  }
+  if (trial.expectHookBound === false) {
+    if (trial.hookBound === true) {
+      reasons.push("UNEXPECTED_HOOK_BOUND");
+    }
+    if ((trial.internalMulDivCalls ?? 0) > 0) {
+      reasons.push(`UNEXPECTED_INTERNAL_MULDIV_CALLS:${trial.internalMulDivCalls}`);
+    }
+  }
 
   if (oracle) {
     if (parsed.checksum !== oracle.checksum) {
@@ -345,12 +373,49 @@ export function judgeNegativeTest(
     if (spec.expectedGuestExitCode !== undefined && obs.exitCode !== spec.expectedGuestExitCode) {
       reasons.push(`GUEST_EXIT_MISMATCH:expected=${spec.expectedGuestExitCode}:actual=${obs.exitCode}`);
     }
+    if (spec.expectedGuestExitCodeNonZero && obs.exitCode === 0) {
+      reasons.push("EXPECTED_NON_ZERO_GUEST_EXIT_BUT_GOT_0");
+    }
     if (
       spec.expectedGuestOutputSubstring &&
       !obs.stdout.includes(spec.expectedGuestOutputSubstring)
     ) {
       reasons.push(`MISSING_GUEST_OUTPUT:${spec.expectedGuestOutputSubstring}`);
     }
+    if (
+      spec.forbidGuestOutputSubstring &&
+      obs.stdout.includes(spec.forbidGuestOutputSubstring)
+    ) {
+      reasons.push(`FORBIDDEN_GUEST_OUTPUT_PRESENT:${spec.forbidGuestOutputSubstring}`);
+    }
+    if (spec.requireNormalTrialReasonPrefix) {
+      const normReasons = obs.normalTrialReasons ?? [];
+      if (!normReasons.some((r) => r.startsWith(spec.requireNormalTrialReasonPrefix!))) {
+        reasons.push(
+          `MISSING_EXPECTED_REASON_PREFIX:${spec.requireNormalTrialReasonPrefix}:actual=${normReasons.join(",") || "none"}`,
+        );
+      }
+    }
+  }
+
+  if (spec.expectedExactFixtureMulDivCalls !== undefined) {
+    const actualFixture = obs.fixtureMulDivCalls ?? 0;
+    if (actualFixture !== spec.expectedExactFixtureMulDivCalls) {
+      reasons.push(
+        `FIXTURE_MULDIV_CALLS_MISMATCH:expected=${spec.expectedExactFixtureMulDivCalls}:actual=${actualFixture}`,
+      );
+    }
+  }
+  if (spec.expectedMaxTotalMulDivCalls !== undefined) {
+    const totalCalls = (obs.fixtureMulDivCalls ?? 0) + (obs.internalMulDivCalls ?? 0);
+    if (totalCalls > spec.expectedMaxTotalMulDivCalls) {
+      reasons.push(
+        `TOTAL_MULDIV_CALLS_EXCEEDED:max=${spec.expectedMaxTotalMulDivCalls}:actual=${totalCalls}`,
+      );
+    }
+  }
+  if (spec.requireHookBound === true && obs.hookBound !== true) {
+    reasons.push("EXPECTED_HOOK_BOUND_BUT_FALSE");
   }
 
   if (spec.requireConditionAPassed && !obs.conditionAPassed) {
@@ -382,6 +447,9 @@ export function judgeNegativeTest(
     targetUrl,
     httpStatus,
     trialId: obs.trialId,
+    fixtureMulDivCalls: obs.fixtureMulDivCalls,
+    internalMulDivCalls: obs.internalMulDivCalls,
+    hookBound: obs.hookBound,
   };
 }
 
