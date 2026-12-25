@@ -117,6 +117,14 @@ export interface BrowserEvalReport {
   allPassed: boolean;
 }
 
+function safeRemoveDir(dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  } catch {
+    // Best-effort temp profile cleanup; lingering Chromium sub-processes may release handles asynchronously.
+  }
+}
+
 function findChromeBinary(explicitBin?: string): { bin: string; version: string } {
   const candidates = [
     explicitBin,
@@ -355,7 +363,7 @@ export async function runSingleChromiumTrial(params: {
       `--user-data-dir=${params.profileDir}`,
       "about:blank",
     ],
-    { stdio: ["ignore", "pipe", "pipe"] },
+    { stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" },
   );
 
   let chromeStderr = "";
@@ -628,8 +636,22 @@ export async function runSingleChromiumTrial(params: {
     return { trial, fullStdout: "" };
   } finally {
     cdp?.close();
-    if (chrome.exitCode === null) {
-      chrome.kill("SIGKILL");
+    if (chrome.pid) {
+      try {
+        if (process.platform !== "win32") {
+          process.kill(-chrome.pid, "SIGKILL");
+        } else if (chrome.exitCode === null) {
+          chrome.kill("SIGKILL");
+        }
+      } catch {
+        if (chrome.exitCode === null) {
+          try {
+            chrome.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }
       await Promise.race([
         new Promise<void>((r) => chrome.once("exit", () => r())),
         new Promise<void>((r) => setTimeout(r, 3000)),
@@ -817,14 +839,14 @@ export async function runBrowserEvalSuite(options: {
           trials.push(trial);
         } finally {
           if (cacheState === "cold") {
-            rmSync(profileDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+            safeRemoveDir(profileDir);
           }
         }
       }
     } finally {
       await server.close();
       if (sharedWarmProfile) {
-        rmSync(sharedWarmProfile, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+        safeRemoveDir(sharedWarmProfile);
       }
     }
   };
@@ -927,7 +949,7 @@ export async function runBrowserEvalSuite(options: {
         negativeTests.push(judged);
       } finally {
         await server.close();
-        rmSync(profileDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+        safeRemoveDir(profileDir);
       }
     };
 
@@ -1080,7 +1102,7 @@ export async function runBrowserEvalSuite(options: {
         branchASucceeded = tA.ok;
       } finally {
         await srvA.close();
-        rmSync(profA, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+        safeRemoveDir(profA);
       }
 
       // Control 6b: branch b with probe_branch_b.dll present
@@ -1112,7 +1134,7 @@ export async function runBrowserEvalSuite(options: {
         branchBSucceededOnNormal = tB.ok;
       } finally {
         await srvB.close();
-        rmSync(profB, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+        safeRemoveDir(profB);
       }
     }
 
