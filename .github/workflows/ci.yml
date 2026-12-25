@@ -6,15 +6,13 @@ jobs:
   inspect-muldiv-dispatch:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect runProcessGroup files map, launch.ts, and core.c guest_write
+      - name: Inspect amd64-libraries, Missing root executable, and memory.c copy_chunk
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "=== Missing root executable in process-group.js ==="
-          grep -n -C 15 "Missing root executable" lib/browser/process-group.js || true
-          echo "=== runProcessGroup signature ==="
-          grep -n -A 25 "export async function runProcessGroup" lib/browser/process-group.js || true
-          echo "=== amd64Libraries in repo ==="
-          grep -rn "amd64Libraries\|amd64-libraries" lib/ src/ 2>/dev/null | head -n 30 || true
-          echo "=== guest_write definition in core.c ==="
-          grep -n -A 20 "void guest_write(" lib/process/core.c lib/process/memory.c 2>/dev/null | head -n 40 || true
+          echo "=== lib/browser/amd64-libraries.js ==="
+          cat lib/browser/amd64-libraries.js
+          echo "=== Missing root executable in server-worker.js ==="
+          grep -n -C 15 "Missing root executable" lib/browser/server-worker.js || true
+          echo "=== memory.c copy_chunk / translate ==="
+          grep -n -A 25 "static void copy_chunk" lib/process/memory.c || true
