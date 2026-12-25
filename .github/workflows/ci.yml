@@ -12,20 +12,18 @@ jobs:
   inspect-muldiv-dispatch:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect disjukr/execute MulDiv dispatch, core.c INT3/trap, and run.js kernelbase exports (read-only)
+      - name: Inspect core.c trap/INT3 handler, run.js instantiate & export scan, and process-group broker postMessage
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "HEAD=$(git rev-parse HEAD)"
-          echo "=== lib/process/core.c lines 3380-3460 ==="
-          sed -n '3380,3460p' lib/process/core.c
-          echo "=== lib/process/core.c grep INT3 / TRAP / guest_read ==="
-          grep -n -C 4 "0xcc\|guest_read\|bindNativeDxgkFeaturePC" lib/process/core.c | head -n 60 || true
-          echo "=== lib/browser/run.js grep kernelbase / bindNativeDxgkFeaturePC / browser: ==="
-          grep -n -C 6 "bindNativeDxgkFeaturePC\|kernelbase" lib/browser/run.js | head -n 80 || true
-          echo "=== lib/browser/process-worker.js ==="
-          head -n 80 lib/browser/process-worker.js || true
-          echo "=== lib/browser/process-group.js options forwarding ==="
-          grep -n -C 5 "options\." lib/browser/process-group.js | head -n 60 || true
-          echo "=== lib/browser/server-worker.js worker spawn / options ==="
-          grep -n -C 5 "process-worker.js" lib/browser/server-worker.js | head -n 60 || true
+          echo "=== core.c around INT3 / 0xcc / trap / breakpoint ==="
+          grep -n -C 15 "regs\.rip ==\|0xcc\|TRAP\|BREAKPOINT\|builtin_leaf" lib/process/core.c | head -n 90 || true
+          echo "=== core.c lines 3330-3385 ==="
+          sed -n '3330,3385p' lib/process/core.c
+          echo "=== run.js WebAssembly.instantiate ==="
+          grep -n -C 15 "WebAssembly\.instantiate" lib/browser/run.js | head -n 60 || true
+          echo "=== run.js lines 5175-5235 (export table scan) ==="
+          sed -n '5175,5235p' lib/browser/run.js
+          echo "=== process-group.js broker.postMessage start ==="
+          grep -n -C 12 "broker\.postMessage({kind:'start'" lib/browser/process-group.js | head -n 40 || true
+          grep -n -C 12 "broker\.postMessage" lib/browser/process-group.js | tail -n 50 || true
