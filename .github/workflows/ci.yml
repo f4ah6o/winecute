@@ -12,22 +12,24 @@ jobs:
   inspect-execute:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect process-group.js, server-worker.js fetch logic, and core.c dispatch hooks (read-only)
+      - name: Inspect process-group.js runProcessGroup, launch.ts amd64Libraries, and core.c PC hook (read-only)
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "=== lib/browser/process-group.js (head 140) ==="
-          head -n 140 lib/browser/process-group.js 2>/dev/null || true
-          echo "=== lib/browser/server-worker.js (lines 370-445) ==="
-          sed -n '370,445p' lib/browser/server-worker.js 2>/dev/null || true
-          echo "=== grep bindWineWin32uPC / builtin_leaf in lib/process/core.c ==="
-          grep -n "bindWineWin32uPC\|builtin_leaf\|bindNativeSyscallPC\|callPulmu\|MulDiv" lib/process/core.c 2>/dev/null | head -n 60 || true
-          echo "=== lib/process/core.c around bindNativeSyscallPC ==="
-          LINE=$(grep -n "bindNativeSyscallPC" lib/process/core.c | head -n 1 | cut -d: -f1)
+          echo "=== runProcessGroup signature ==="
+          LINE=$(grep -n "export.*function runProcessGroup" lib/browser/process-group.js | head -n 1 | cut -d: -f1)
           if [ -n "$LINE" ]; then
-            START=$((LINE - 10)); END=$((LINE + 50))
-            sed -n "${START},${END}p" lib/process/core.c
+            sed -n "${LINE},$((LINE + 80))p" lib/browser/process-group.js
           fi
+          echo "=== grep amd64Libraries in lib/browser/ ==="
+          grep -rn "amd64Libraries" lib/browser/ || true
+          echo "=== lib/browser/launch.ts around amd64Libraries ==="
+          LINE2=$(grep -n "amd64Libraries" lib/browser/launch.ts | head -n 1 | cut -d: -f1)
+          if [ -n "$LINE2" ]; then
+            sed -n "$((LINE2 - 5)),$((LINE2 + 45))p" lib/browser/launch.ts
+          fi
+          echo "=== core.c usage of native_dxgk_feature_pc ==="
+          grep -n -C 8 "native_dxgk_feature_pc" lib/process/core.c | head -n 60 || true
 
   typecheck-test-and-e2e:
     runs-on: ubuntu-latest
