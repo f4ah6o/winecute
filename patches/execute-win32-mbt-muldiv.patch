@@ -13,7 +13,7 @@ diff --git a/lib/process/core.c b/lib/process/core.c
  __attribute__((import_module("browser"),import_name("wow64Module")))
  extern unsigned wow64_module(unsigned op,unsigned handle,unsigned value,unsigned size);
  __attribute__((import_module("browser"),import_name("processRequest")))
-@@ -488,6 +493,18 @@ static uint64_t stack_argument(unsigned offset) {
+@@ -488,6 +493,17 @@ static uint64_t stack_argument(unsigned offset) {
          value |= (uint64_t)*translate(regs.gpr[4]+offset+i,READ) << (8*i);
      return value;
  }
@@ -27,12 +27,11 @@ diff --git a/lib/process/core.c b/lib/process/core.c
 +    win32_mbt_muldiv_pc = pc;
 +    win32_mbt_fixture_start = fixture_start;
 +    win32_mbt_fixture_end = fixture_end;
-+    pulmu_code_changed();
 +}
  WINE_IMPORT("_cputs") int wine_cputs(const char *);
  WINE_IMPORT("strchr") char *wine_strchr(const char *, int);
  WINE_IMPORT("RtlNtStatusToDosErrorNoTeb") uint32_t wine_error(uint32_t);
-@@ -4010,7 +4027,32 @@
+@@ -4010,7 +4026,32 @@
      if (regs.is_compat && breakpoint_opcode==0xcc && active->wow_leaf_gate) {
          const uint64_t cleanup=regs.rip-1-active->wow_leaf_gate;
          if (cleanup<=20 && !(cleanup&3)) return wow64_leaf_call((unsigned)cleanup);
