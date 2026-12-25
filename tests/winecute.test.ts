@@ -87,15 +87,16 @@ function buildSyntheticPe64(opts?: {
   view.setBigUint64(0x448, 0x8000_0000_0000_002an, true); // Ordinal 42
   view.setBigUint64(0x450, 0n, true);
 
-  // DLL name at RVA 0x2060 (file 0x460)
+  // Hint/Name at RVA 0x2080 (file 0x480)
+  view.setUint16(0x480, 12, true);
+  buf.set(Buffer.from("MulDiv\0"), 0x482);
+
+  // DLL name at RVA 0x2060 (file 0x460); fill after Hint/Name when testing unterminated strings
   if (opts?.unterminatedDllName) {
     buf.fill(0x41, 0x460, 0x800);
   } else {
     buf.set(Buffer.from("KERNEL32.dll\0"), 0x460);
   }
-  // Hint/Name at RVA 0x2080 (file 0x480)
-  view.setUint16(0x480, 12, true);
-  buf.set(Buffer.from("MulDiv\0"), 0x482);
 
   if (opts?.includeDelayImport) {
     // Delay descriptor at RVA 0x2100 (file 0x500)
@@ -258,11 +259,17 @@ test("double-pack into separate directories yields identical manifest SHA-256 an
     assert.equal(stats.fallbackToFullCount, 1);
     assert.equal(stats.specializationSucceeded, false);
 
-    // Tampering packed file must fail verifyPackedDir
-    writeFileSync(path.join(out1, "files", "system32", "kernel32.dll"), "TAMPERED");
+    // Tampering packed file with same length must trigger HASH_MISMATCH
+    writeFileSync(path.join(out1, "files", "system32", "kernel32.dll"), "TAMPERED!");
     const vTampered = verifyPackedDir(out1);
     assert.equal(vTampered.ok, false);
     assert.equal(vTampered.errors[0]!.code, "HASH_MISMATCH");
+
+    // Tampering packed file with different length must trigger SIZE_MISMATCH
+    writeFileSync(path.join(out1, "files", "system32", "kernel32.dll"), "SHORT");
+    const vResized = verifyPackedDir(out1);
+    assert.equal(vResized.ok, false);
+    assert.equal(vResized.errors[0]!.code, "SIZE_MISMATCH");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
