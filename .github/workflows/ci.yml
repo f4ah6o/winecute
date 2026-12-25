@@ -1,29 +1,22 @@
 name: CI
-
 on:
-  push:
-    branches: [main]
   pull_request:
-
-permissions:
-  contents: read
-
+    branches: [main]
 jobs:
   inspect-muldiv-dispatch:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect core.c trap/INT3 handler, run.js instantiate & export scan, and process-group broker postMessage
+      - name: Inspect core.c CPU_BREAKPOINT, builtin-leaf.h, and run.js core instantiation
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "=== core.c around INT3 / 0xcc / trap / breakpoint ==="
-          grep -n -C 15 "regs\.rip ==\|0xcc\|TRAP\|BREAKPOINT\|builtin_leaf" lib/process/core.c | head -n 90 || true
-          echo "=== core.c lines 3330-3385 ==="
-          sed -n '3330,3385p' lib/process/core.c
-          echo "=== run.js WebAssembly.instantiate ==="
-          grep -n -C 15 "WebAssembly\.instantiate" lib/browser/run.js | head -n 60 || true
-          echo "=== run.js lines 5175-5235 (export table scan) ==="
-          sed -n '5175,5235p' lib/browser/run.js
-          echo "=== process-group.js broker.postMessage start ==="
-          grep -n -C 12 "broker\.postMessage({kind:'start'" lib/browser/process-group.js | head -n 40 || true
-          grep -n -C 12 "broker\.postMessage" lib/browser/process-group.js | tail -n 50 || true
+          echo "=== core.c lines 3385-3455 (CPU_BREAKPOINT / trap) ==="
+          sed -n '3385,3455p' lib/process/core.c
+          echo "=== core.c lines 3490-3550 ==="
+          sed -n '3490,3550p' lib/process/core.c
+          echo "=== lib/process/builtin-leaf.h (first 60 lines) ==="
+          head -n 60 lib/process/builtin-leaf.h
+          echo "=== run.js core instantiation ==="
+          grep -n -C 12 "new WebAssembly.Instance\|WebAssembly.instantiate" lib/browser/run.js lib/browser/process-worker.js lib/browser/server-worker.js | head -n 80 || true
+          echo "=== run.js export scan header (lines 5140-5175) ==="
+          sed -n '5140,5175p' lib/browser/run.js
