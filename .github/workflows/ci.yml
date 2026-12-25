@@ -6,8 +6,15 @@ jobs:
   inspect-muldiv-dispatch:
     runs-on: ubuntu-24.04
     steps:
-      - name: Check how Pulmu AOT matches pages
+      - name: Inspect Pulmu AOT lookup and core.c exports/breakpoint
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          grep -n -C 12 "createPulmuAot\|pulmuPageKey" lib/browser/server-worker.js lib/pulmu/*.js 2>/dev/null | head -n 65 || true
+          echo "=== PULMU AOT LOOKUP ==="
+          grep -n -A 35 "function createPulmuAot" lib/pulmu/*.js 2>/dev/null || true
+          echo "=== CORE.C CPU_BREAKPOINT ==="
+          sed -n '4000,4045p' lib/process/core.c
+          echo "=== CORE.C EXPORT EXAMPLES ==="
+          grep -n "export_name\|import_name" lib/process/core.c | head -n 30
+          echo "=== CORE.C GUEST_CAN_ACCESS ==="
+          grep -n -C 5 "guest_can_access\|guest_write(" lib/process/core.c | head -n 30
