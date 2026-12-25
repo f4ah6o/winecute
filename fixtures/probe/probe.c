@@ -1,3 +1,4 @@
+#include <conio.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -14,16 +15,19 @@ static void emit_out(const char *fmt, ...) {
   int n = vsnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
   if (n <= 0) return;
-  DWORD len = (DWORD)((size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1);
+  size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+  buf[len] = '\0';
   HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
   if (hOut != NULL && hOut != INVALID_HANDLE_VALUE) {
-    DWORD written = 0;
-    if (WriteFile(hOut, buf, len, &written, NULL) && written > 0) {
-      return;
+    DWORD ft = GetFileType(hOut);
+    if (ft == FILE_TYPE_PIPE || ft == FILE_TYPE_DISK) {
+      DWORD written = 0;
+      if (WriteFile(hOut, buf, (DWORD)len, &written, NULL) && written > 0) {
+        return;
+      }
     }
   }
-  fwrite(buf, 1, len, stdout);
-  fflush(stdout);
+  _cputs(buf);
 }
 
 static uint32_t fnv1a_u32(uint32_t h, uint32_t v) {
