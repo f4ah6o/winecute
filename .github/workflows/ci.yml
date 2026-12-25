@@ -6,13 +6,13 @@ jobs:
   inspect-muldiv-dispatch:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect lib/build.js process.wasm compilation and process-worker.js run() arguments
+      - name: Inspect run.js traceImages and process-worker.js execute() call
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "=== lib/build.js core.c / process.wasm ==="
-          grep -n -C 10 "core\.c\|process\.wasm" lib/build.js | head -n 60
-          echo "=== process-worker.js run() invocation ==="
-          grep -n -C 15 "runProcess\|run(" lib/browser/process-worker.js | head -n 50
-          echo "=== run.js traceImages / image tracking ==="
-          grep -n "traceImages" lib/browser/run.js | head -n 25
+          echo "=== run.js lines 785-815 (traceImages) ==="
+          sed -n '785,815p' lib/browser/run.js
+          echo "=== process-worker.js lines 160-240 ==="
+          sed -n '160,240p' lib/browser/process-worker.js
+          echo "=== server-worker.js lines 4205-4230 ==="
+          sed -n '4205,4230p' lib/browser/server-worker.js
