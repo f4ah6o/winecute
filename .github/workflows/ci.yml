@@ -6,13 +6,13 @@ jobs:
   inspect-muldiv-dispatch:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect core.c event==CPU_BREAKPOINT, process-worker.js, and server-worker.js worker.postMessage
+      - name: Inspect worker->broker->main message flow and core.c imports/exports
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "=== core.c event==CPU_BREAKPOINT / gates dispatch ==="
-          grep -n -C 25 "event == CPU_BREAKPOINT\|event==CPU_BREAKPOINT\|dispatch_service:" lib/process/core.c | head -n 95
-          echo "=== process-worker.js ==="
-          sed -n '60,160p' lib/browser/process-worker.js
-          echo "=== server-worker.js worker.postMessage ==="
-          grep -n -C 10 "worker\.postMessage" lib/browser/server-worker.js | head -n 45
+          echo "=== process-worker.js tail ==="
+          tail -n 50 lib/browser/process-worker.js
+          echo "=== server-worker.js finish/exit ==="
+          grep -n -C 8 "kind: 'exit'\|kind:'exit'\|kind: \"exit\"" lib/browser/server-worker.js lib/browser/process-group.js | head -n 55
+          echo "=== core.c guest_write / vm_host / mapping_version ==="
+          grep -n "guest_can_access\|vm_host\|mapping_version" lib/process/core.c | head -n 30
