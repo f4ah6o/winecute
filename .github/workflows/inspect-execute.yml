@@ -7,15 +7,13 @@ jobs:
   inspect-execute:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect consoleAccess and process-group output
+      - name: Inspect how tests capture stdout from runProcessGroup
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "=== server-worker.js consoleAccess ==="
-          grep -n -C 10 "consoleAccess" lib/browser/server-worker.js | head -n 40 || true
-          echo "=== server-worker.js kind === 'output' or postMessage output ==="
-          grep -n -C 6 "output" lib/browser/server-worker.js | head -n 40 || true
-          echo "=== process-group.js resolve( ==="
-          grep -n -C 8 "resolve(" lib/browser/process-group.js | head -n 40 || true
-          echo "=== test/ or example calling runProcessGroup ==="
-          grep -rn -C 5 "runProcessGroup(" test/ lib/ | head -n 50 || true
+          echo "=== lib/tests with TextDecoder or output ==="
+          grep -rn -C 6 "runProcessGroup" lib/tests/ | head -n 80 || true
+          echo "=== process-group.js broker.onmessage ==="
+          grep -n -C 15 "kind === 'output'" lib/browser/process-group.js || true
+          echo "=== server-worker.js kind === 'output' ==="
+          grep -n -C 12 "kind === 'output'" lib/browser/server-worker.js || true
