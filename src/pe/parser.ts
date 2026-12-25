@@ -355,6 +355,9 @@ export function parsePe32Plus(bytes: Uint8Array): Pe32PlusInfo {
       if (attrs === 0 && rawName === 0 && rawInt === 0 && rawIat === 0) {
         break;
       }
+      if (i === MAX_IMPORT_DLLS - 1) {
+        throw new PeParseError("LIMIT_EXCEEDED", `Delay import directory exceeded ${MAX_IMPORT_DLLS} DLLs`);
+      }
       const isRva = (attrs & 1) !== 0;
       const toRva = (val: number, field: string): number => {
         if (val === 0) return 0;

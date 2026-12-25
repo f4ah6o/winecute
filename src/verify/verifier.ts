@@ -123,7 +123,17 @@ export class SpecializedDeliveryAdapter {
     const rootAbs = path.resolve(distDir);
     const manifest = JSON.parse(readFileSync(path.join(rootAbs, "manifest.v1.json"), "utf8")) as PackManifestV1;
     this.distFilesRoot = path.resolve(rootAbs, "files");
-    this.fallbackRuntimeRoot = fallbackRuntimeDir ? path.resolve(fallbackRuntimeDir) : null;
+    if (fallbackRuntimeDir) {
+      const fbAbs = path.resolve(fallbackRuntimeDir);
+      // Support both unpacked runtime roots and packed dist directories (`manifest.v1.json` + `files/`)
+      const packedFilesRoot = path.resolve(fbAbs, "files");
+      this.fallbackRuntimeRoot =
+        existsSync(path.join(fbAbs, "manifest.v1.json")) && existsSync(packedFilesRoot)
+          ? packedFilesRoot
+          : fbAbs;
+    } else {
+      this.fallbackRuntimeRoot = null;
+    }
     this.manifestByPath = new Map(manifest.files.map((f) => [f.relativePath, f]));
   }
 

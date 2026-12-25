@@ -250,8 +250,17 @@ test("double-pack into separate directories yields identical manifest SHA-256 an
     const v1 = verifyPackedDir(out1);
     assert.equal(v1.ok, true);
 
-    // Fallback to full runtime must be counted and mark specializationSucceeded=false
-    const adapter = new SpecializedDeliveryAdapter(out1, rt);
+    // Fallback to full runtime must work for both raw runtime dirs and packed dist_full dirs
+    const fullPlan = generatePlanV1(pe, inv, [], {
+      profile: "online",
+      targetPeSha256: "deadbeef",
+      runtimeRevision: "pinned-test-rev",
+      excludeUnobservedOptional: false,
+    });
+    const outFull = path.join(tmp, "out_full");
+    packFromPlan(fullPlan, rt, outFull);
+
+    const adapter = new SpecializedDeliveryAdapter(out1, outFull);
     adapter.prefetchEager();
     assert.equal(adapter.getStats().specializationSucceeded, true);
     adapter.fetchFile("system32/unused_big.dll");

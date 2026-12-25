@@ -133,6 +133,22 @@ export function runBenchSuite(config: BenchConfig): BenchReport {
   const warmAdapters = new Map<BenchConditionId, SpecializedDeliveryAdapter>();
 
   for (const mode of modes) {
+    // Pre-warm adapters before timed warm trials so trial 0 is genuinely warm (0 transfer bytes)
+    if (mode === "warm") {
+      for (const condition of config.conditions) {
+        const isSpecialized = condition === "B" || condition === "D";
+        const adapter = isSpecialized
+          ? new SpecializedDeliveryAdapter(config.specializedDistDir, config.fullRuntimeDir)
+          : new SpecializedDeliveryAdapter(config.fullRuntimeDir, null);
+        if (isSpecialized) {
+          adapter.prefetchEager();
+        } else {
+          adapter.prefetchAll();
+        }
+        warmAdapters.set(condition, adapter);
+      }
+    }
+
     for (let t = 0; t < config.trialsPerMode; t++) {
       // Alternate condition order per trial to reduce drift/cache bias
       const ordered = t % 2 === 0 ? [...config.conditions] : [...config.conditions].reverse();
@@ -145,26 +161,26 @@ export function runBenchSuite(config: BenchConfig): BenchReport {
         let totalTransferBytes = 0;
         let fallbackToFullCount = 0;
 
-        if (isSpecialized) {
-          let adapter = mode === "warm" ? warmAdapters.get(condition) : undefined;
-          if (!adapter) {
-            adapter = new SpecializedDeliveryAdapter(config.specializedDistDir, config.fullRuntimeDir);
-            adapter.prefetchEager();
-            if (mode === "warm") warmAdapters.set(condition, adapter);
-          }
+        if (mode === "warm") {
+          const adapter = warmAdapters.get(condition)!;
           const stats = adapter.getStats();
-          initialTransferBytes = mode === "warm" && t > 0 ? 0 : stats.initialTransferBytes;
-          totalTransferBytes = mode === "warm" && t > 0 ? 0 : stats.totalTransferBytes;
+          initialTransferBytes = 0;
+          totalTransferBytes = 0;
+          fallbackToFullCount = stats.fallbackToFullCount;
+        } else if (isSpecialized) {
+          const adapter = new SpecializedDeliveryAdapter(config.specializedDistDir, config.fullRuntimeDir);
+          adapter.prefetchEager();
+          const stats = adapter.getStats();
+          initialTransferBytes = stats.initialTransferBytes;
+          totalTransferBytes = stats.totalTransferBytes;
           fallbackToFullCount = stats.fallbackToFullCount;
         } else {
           // Upstream standard delivery fetches the full unspecialized runtime upfront on cold start
           const adapter = new SpecializedDeliveryAdapter(config.fullRuntimeDir, null);
-          if (mode === "cold" || t === 0) {
-            adapter.prefetchAll();
-            const stats = adapter.getStats();
-            initialTransferBytes = stats.initialTransferBytes;
-            totalTransferBytes = stats.totalTransferBytes;
-          }
+          adapter.prefetchAll();
+          const stats = adapter.getStats();
+          initialTransferBytes = stats.initialTransferBytes;
+          totalTransferBytes = stats.totalTransferBytes;
         }
         const firstResponseMs = performance.now() - tFetch0;
 
