@@ -6,16 +6,26 @@ jobs:
   inspect:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect gates, IMPORT_COUNT, and Pulmu code modification
+      - name: Inspect exact patch context lines in disjukr/execute
         run: |
           mkdir -p /tmp/ex && cd /tmp/ex
           git init -q
           git remote add origin https://github.com/disjukr/execute.git
           git fetch --depth 1 origin ec784aa5e7c993f341788901a544722d76882db2
           git checkout -q FETCH_HEAD
-          echo "=== IMPORT_COUNT / gates in lib/process/ ==="
-          grep -rn -C 4 "IMPORT_COUNT\|gates" lib/process/core.c | head -n 55
-          echo "=== pulmu AOT page lookup in lib/browser/ ==="
-          grep -rn -C 6 "pulmu_code_changed\|pulmuCodeChanged\|aot" lib/browser/ | head -n 55
-          echo "=== run.js export forwarder / MulDiv / kernelbase ==="
-          grep -rn -C 6 "kernelbase.dll" lib/browser/run.js | head -n 50
+          echo "=== lib/process/core.c 165-180 ==="
+          sed -n '165,180p' lib/process/core.c
+          echo "=== lib/process/core.c 418-430 ==="
+          sed -n '418,430p' lib/process/core.c
+          echo "=== lib/process/core.c 4005-4025 ==="
+          sed -n '4005,4025p' lib/process/core.c
+          echo "=== lib/browser/run.js 5100-5135 (mapPe exports start) ==="
+          sed -n '5100,5135p' lib/browser/run.js
+          echo "=== lib/browser/run.js 5205-5228 ==="
+          sed -n '5205,5228p' lib/browser/run.js
+          echo "=== lib/browser/server-worker.js 4205-4240 ==="
+          sed -n '4205,4240p' lib/browser/server-worker.js
+          echo "=== lib/browser/server-worker.js 1540-1552 ==="
+          sed -n '1540,1552p' lib/browser/server-worker.js
+          echo "=== lib/browser/process-group.js 3315-3343 ==="
+          sed -n '3315,3343p' lib/browser/process-group.js
