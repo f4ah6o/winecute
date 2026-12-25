@@ -32,7 +32,7 @@ diff --git a/lib/process/core.c b/lib/process/core.c
  WINE_IMPORT("_cputs") int wine_cputs(const char *);
  WINE_IMPORT("strchr") char *wine_strchr(const char *, int);
  WINE_IMPORT("RtlNtStatusToDosErrorNoTeb") uint32_t wine_error(uint32_t);
-@@ -4010,6 +4027,22 @@
+@@ -4010,7 +4027,24 @@
      if (regs.is_compat && breakpoint_opcode==0xcc && active->wow_leaf_gate) {
          const uint64_t cleanup=regs.rip-1-active->wow_leaf_gate;
          if (cleanup<=20 && !(cleanup&3)) return wow64_leaf_call((unsigned)cleanup);
@@ -60,7 +60,7 @@ diff --git a/lib/process/core.c b/lib/process/core.c
 diff --git a/lib/browser/run.js b/lib/browser/run.js
 --- a/lib/browser/run.js
 +++ b/lib/browser/run.js
-@@ -12,6 +12,18 @@ function isMappingLockedRPC(op) {
+@@ -12,6 +12,19 @@ function isMappingLockedRPC(op) {
  function runExecutable(module, file, write, options = {}) {
    const PAGE = 4096;
    let messageReply, networkReply;
@@ -80,7 +80,7 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
    // ws2_32 uses one pointer-width-independent request on both architectures.
    // The desktop receives only copied bytes and an isolated reply buffer.
    function guestNetwork(action, ptr) {
-@@ -4246,6 +4258,12 @@
+@@ -4246,7 +4259,13 @@
        copyGuestBytes(va,pixels);
        options.surface.present(hwnd >>> 0,pixels,overlay);
      },
@@ -94,22 +94,21 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
      loadLocaleNls() {
        if (!localeDataPath) return 0n;
        const file = readLibrary(localeDataPath);
-@@ -5038,6 +5056,7 @@
+@@ -5038,5 +5057,6 @@
      } finally { imageFile=null; }
      check(va, 'Invalid or unsupported image sections');
 +    if (!dll && !win32MbtMainEnd) { win32MbtMainStart = va; win32MbtMainEnd = va + BigInt(size); }
      function span(r, len) { check(r > 0 && r+len <= size, 'Invalid image RVA'); return r; }
      const read = (r,width) => core.gather(va,BigInt(span(r,width)),width);
      const u32 = r => Number(read(r,4)), u16 = r => Number(read(r,2));
-@@ -5088,6 +5107,7 @@
-       // entries and a null AddressOfFunctions. No vector is read then.
+@@ -5088,5 +5108,6 @@
        const ft=funcs ? span(u32(exp+28),funcs*4) : 0;
        const nativeNtdll = dll && path.split(/[\\/]/).at(-1).toLowerCase()==='ntdll.dll';
 +      const win32MbtKernelbase = dll && !!win32MbtMulDivFn && path.split(/[\\/]/).at(-1).toLowerCase()==='kernelbase.dll';
        // Only Wine's exact AMD64 stub ABI carries its private HWND selectors.
        // In particular, a native Windows win32u.dll is not a Wine service source.
        const win32u = dll && path.split(/[\\/]/).at(-1).toLowerCase()==='win32u.dll';
-@@ -5217,6 +5237,13 @@
+@@ -5217,7 +5238,14 @@
                if (label==='RtlInitNlsTables') nativeNlsInit=va+BigInt(target);
                if (label==='RtlResetRtlTranslations') nativeNlsReset=va+BigInt(target);
              }
@@ -124,7 +123,7 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
          }
        }
        // Native ntdll can call its own NT entry directly, without a PE import.
-@@ -5956,6 +5983,7 @@
+@@ -5956,6 +5984,7 @@
      options.execution?.releaseCpuLease?.();
      options.jit?.pulmu?.report(core,true);
      pulmuProcessor?.report?.(true);
@@ -154,7 +153,7 @@ diff --git a/lib/browser/server-worker.js b/lib/browser/server-worker.js
          if (msg.kind === 'exit') finish(endpoint, msg.code, msg.error);
          if (msg.kind !== 'request') return;
          const q = msg.message;
-@@ -4212,6 +4213,7 @@
+@@ -4212,4 +4213,5 @@
            inputSequence:endpoint.inputSequence, keyGeneration:keyGeneration.buffer, screenSize:data.screenSize, gamepadState:data.gamepadState, file:thread ? null : file, libraries:thread ? undefined : libraries, filesystemFirst:data.filesystemFirst, mailbox:caller.mailbox.buffer,drawSlot,
            thread,userTime:worker.userTime.buffer, pulmu:!!updatePulmu,builtinKeys,tracePulmu:data.tracePulmu,
 +          win32MbtMulDiv:data.win32MbtMulDiv===true,win32MbtModule:data.win32MbtModule,
@@ -171,7 +170,7 @@ diff --git a/lib/browser/process-group.js b/lib/browser/process-group.js
        if (data.kind === 'pulmuStats' || data.kind === 'pulmuCompiled' || data.kind === 'pulmuProfiled' ||
            data.kind === 'pulmuCycle' || data.kind === 'pulmuJob' || data.kind === 'pulmuPack') {
          data.group = pulmuGroup;
-@@ -3335,6 +3336,7 @@
+@@ -3335,4 +3336,5 @@
      broker.postMessage({module, serverModule:options.serverModule, files, path, screenSize, gamepadState, compositionTiming:timing.shared, canvasFilters,
        pulmu:options.pulmu!==false,tracePulmu:typeof options.onPulmu==='function',
 +      win32MbtMulDiv:options.win32MbtMulDiv===true,win32MbtModule:options.win32MbtModule,
