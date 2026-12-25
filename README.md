@@ -22,7 +22,8 @@ winecute bench --fixture probe --out results.json
 - `src/trace/tracer.ts`: Separates static imports, actual runtime loads, dynamic loads, and actual API calls.
 - `src/plan/planner.ts`: Deterministic `plan.v1.json` generator (no timestamps or host absolute paths; conservative default retention; offline mode fails on missing required dependencies).
 - `src/pack/packer.ts` & `src/verify/verifier.ts`: Reproducible non-destructive packer and integrity-checked delivery adapter tracking fallback-to-full counts.
-- `src/bench/bench.ts`: Alternating cold/warm benchmark harness (Conditions A/B in v0.1; A/B/C/D with `win32.mbt` in PR 2).
+- `src/win32/bridge.ts` & `win32-mbt.lock.json`: Pinned `f4ah6o/win32.mbt` (`main` SHA `5fa6c4a7227930c503f9a7101636f0773d61c806`) opt-in Wasm bridge validating `capabilities.v1.json`, enforcing 0 Wasm imports, and rejecting stateful API replacement.
+- `src/bench/bench.ts`: Alternating cold/warm 4-condition (A/B/C/D) benchmark harness recording median/IQR workload duration, Wasm `MulDiv` dispatch time, initial/total transfer bytes, fallback counts, and replaced/delegated/unsupported API call counts.
 
 ## Verification
 
