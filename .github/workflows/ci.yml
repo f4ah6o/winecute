@@ -6,19 +6,13 @@ jobs:
   inspect-muldiv-dispatch:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect pulmu AOT / page invalidation and exact patch context lines
+      - name: Inspect lib/build.js process.wasm compilation and process-worker.js run() arguments
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "=== core.c lines 155-185 ==="
-          sed -n '155,185p' lib/process/core.c
-          echo "=== core.c lines 4000-4025 ==="
-          sed -n '4000,4025p' lib/process/core.c
-          echo "=== run.js lines 1030-1055 ==="
-          sed -n '1030,1055p' lib/browser/run.js
-          echo "=== run.js lines 5210-5235 ==="
-          sed -n '5210,5235p' lib/browser/run.js
-          echo "=== process-worker.js call to run() ==="
-          grep -n -C 8 "await run(" lib/browser/process-worker.js || grep -n -C 8 "run(data\." lib/browser/process-worker.js || tail -n 120 lib/browser/process-worker.js | head -n 55
-          echo "=== pulmu AOT check for kernelbase ==="
-          grep -n "kernelbase" lib/browser/server-worker.js lib/pulmu/*.js 2>/dev/null | head -n 20 || true
+          echo "=== lib/build.js core.c / process.wasm ==="
+          grep -n -C 10 "core\.c\|process\.wasm" lib/build.js | head -n 60
+          echo "=== process-worker.js run() invocation ==="
+          grep -n -C 15 "runProcess\|run(" lib/browser/process-worker.js | head -n 50
+          echo "=== run.js traceImages / image tracking ==="
+          grep -n "traceImages" lib/browser/run.js | head -n 25
