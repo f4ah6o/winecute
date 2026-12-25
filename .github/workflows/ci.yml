@@ -9,104 +9,23 @@ permissions:
   contents: read
 
 jobs:
-  typecheck-test-and-e2e:
-    runs-on: ubuntu-latest
+  inspect-muldiv-dispatch:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Install MoonBit and build pinned f4ah6o/win32.mbt Wasm artifact
-        run: |
-          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
-          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.moon/bin:$PATH"
-          PINNED_SHA=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("win32-mbt.lock.json","utf8")).commitSha)')
-          echo "PINNED_WIN32_MBT_SHA=$PINNED_SHA"
-          git clone https://github.com/f4ah6o/win32.mbt.git /tmp/win32-mbt
-          git -C /tmp/win32-mbt checkout "$PINNED_SHA"
-          (cd /tmp/win32-mbt && moon build --target wasm --release)
-          WASM_PATH=$(find /tmp/win32-mbt/_build /tmp/win32-mbt/target -name "wasm_exports.wasm" 2>/dev/null | head -n 1)
-          test -n "$WASM_PATH"
-          echo "WIN32_WASM_PATH=$WASM_PATH" >> "$GITHUB_ENV"
-          echo "WIN32_CAPABILITIES_PATH=/tmp/win32-mbt/capabilities.v1.json" >> "$GITHUB_ENV"
-          echo "WIN32_MBT_COMMIT=$PINNED_SHA" >> "$GITHUB_ENV"
-          sha256sum "$WASM_PATH"
-
-      - name: Verify clean lockfile install and strict TypeScript check
-        run: |
-          npm ci
-          mkdir -p /tmp/ts-check
-          npm --prefix /tmp/ts-check install --no-save typescript@5.7.3 @types/node@22.10.5
-          /tmp/ts-check/node_modules/.bin/tsc -p tsconfig.json --typeRoots /tmp/ts-check/node_modules/@types
-
-      - name: Run unit, negative, and regression tests
-        env:
-          WINECUTE_TEST_WIN32_WASM: ${{ env.WIN32_WASM_PATH }}
-          WINECUTE_TEST_WIN32_CAPABILITIES: ${{ env.WIN32_CAPABILITIES_PATH }}
-        run: npm test
-
-      - name: Install MinGW-w64 and Wine64
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-mingw-w64-x86-64 wine64
-
-      - name: Build custom x64 probe.exe and probe_helper.dll
-        run: |
-          x86_64-w64-mingw32-gcc -O2 -shared -Wall -Wextra fixtures/probe/helper.c -o fixtures/probe/probe_helper.dll
-          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe.c -o fixtures/probe/probe.exe -lkernel32
-          sha256sum fixtures/probe/probe.exe fixtures/probe/probe_helper.dll
-
-      - name: Verify README CLI pipeline and isolated diagnostics in clean checkout
-        run: |
-          mkdir -p /tmp/runtime_sample/system32 /tmp/runtime_sample/app
-          cp fixtures/probe/probe_helper.dll /tmp/runtime_sample/app/probe_helper.dll
-          for dll in kernel32.dll kernelbase.dll ntdll.dll msvcrt.dll ucrtbase.dll user32.dll gdi32.dll advapi32.dll shell32.dll ole32.dll comctl32.dll winmm.dll; do
-            src=$(find /usr/lib/x86_64-linux-gnu/wine/x86_64-windows -iname "$dll" 2>/dev/null | head -n 1 || true)
-            if [ -n "$src" ]; then
-              cp "$src" "/tmp/runtime_sample/system32/$dll"
-            fi
-          done
-
-          ./bin/winecute inspect fixtures/probe/probe.exe --out /tmp/imports.json
-          ./bin/winecute inventory /tmp/runtime_sample --out /tmp/inventory.json
-          ./bin/winecute trace fixtures/probe/probe.exe --runtime /tmp/runtime_sample --args "42 50000 a" --require-done-marker --out /tmp/trace.jsonl
-          ./bin/winecute plan --imports /tmp/imports.json --inventory /tmp/inventory.json --trace /tmp/trace.jsonl --profile online --out /tmp/plan_full.json
-          ./bin/winecute plan --imports /tmp/imports.json --inventory /tmp/inventory.json --trace /tmp/trace.jsonl --profile online --exclude-unobserved-optional --out /tmp/plan_spec.json
-          ./bin/winecute pack --plan /tmp/plan_full.json --runtime /tmp/runtime_sample --out /tmp/dist_full
-          ./bin/winecute pack --plan /tmp/plan_spec.json --runtime /tmp/runtime_sample --out /tmp/dist_spec
-          ./bin/winecute verify /tmp/dist_full
-          ./bin/winecute verify /tmp/dist_spec
-
-          ./bin/winecute bench --diagnostic native-wine-reference --fixture probe --pe fixtures/probe/probe.exe --trials 2 --out /tmp/diag_wine.json
-          ./bin/winecute bench --diagnostic wasm-replay --fixture probe --pe fixtures/probe/probe.exe --win32-wasm "$WIN32_WASM_PATH" --win32-capabilities "$WIN32_CAPABILITIES_PATH" --win32-commit "$WIN32_MBT_COMMIT" --trials 2 --out /tmp/diag_wasm.json
-          ./bin/winecute bench --diagnostic delivery-simulation --fixture probe --pe fixtures/probe/probe.exe --runtime-full /tmp/dist_full --runtime-spec /tmp/dist_spec --trials 2 --out /tmp/diag_delivery.json
-
-      - name: Inspect upstream disjukr/execute (read-only) for Round 2 Chromium & MulDiv dispatch
+      - name: Inspect disjukr/execute MulDiv dispatch, core.c INT3/trap, and run.js kernelbase exports (read-only)
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "EXECUTE_HEAD_SHA=$(git rev-parse HEAD)"
-          echo "=== FILES ==="
-          find . -maxdepth 3 -not -path '*/.*' | sort | head -n 120
-          echo "=== package.json ==="
-          cat package.json
-          echo "=== lib/README.md ==="
-          cat lib/README.md 2>/dev/null || true
-          echo "=== lib/pulmu/README.md ==="
-          cat lib/pulmu/README.md 2>/dev/null || true
-          echo "=== lib/kwemu/patches/0043-amd64-function-dispatch.patch ==="
-          cat lib/kwemu/patches/0043-amd64-function-dispatch.patch 2>/dev/null || true
-          echo "=== lib/process/pulmu.h ==="
-          cat lib/process/pulmu.h 2>/dev/null || true
-          echo "=== .github/workflows ==="
-          ls -la .github/workflows 2>/dev/null || true
-          for f in .github/workflows/*.yml .github/workflows/*.yaml; do
-            if [ -f "$f" ]; then
-              echo "--- $f ---"
-              head -n 120 "$f"
-            fi
-          done
+          echo "HEAD=$(git rev-parse HEAD)"
+          echo "=== lib/process/core.c lines 3380-3460 ==="
+          sed -n '3380,3460p' lib/process/core.c
+          echo "=== lib/process/core.c grep INT3 / TRAP / guest_read ==="
+          grep -n -C 4 "0xcc\|guest_read\|bindNativeDxgkFeaturePC" lib/process/core.c | head -n 60 || true
+          echo "=== lib/browser/run.js grep kernelbase / bindNativeDxgkFeaturePC / browser: ==="
+          grep -n -C 6 "bindNativeDxgkFeaturePC\|kernelbase" lib/browser/run.js | head -n 80 || true
+          echo "=== lib/browser/process-worker.js ==="
+          head -n 80 lib/browser/process-worker.js || true
+          echo "=== lib/browser/process-group.js options forwarding ==="
+          grep -n -C 5 "options\." lib/browser/process-group.js | head -n 60 || true
+          echo "=== lib/browser/server-worker.js worker spawn / options ==="
+          grep -n -C 5 "process-worker.js" lib/browser/server-worker.js | head -n 60 || true
