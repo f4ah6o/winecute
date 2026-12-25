@@ -6,18 +6,16 @@ jobs:
   inspect:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect options plumbing and Pulmu INT3 handling
+      - name: Inspect gates, IMPORT_COUNT, and Pulmu code modification
         run: |
           mkdir -p /tmp/ex && cd /tmp/ex
           git init -q
           git remote add origin https://github.com/disjukr/execute.git
           git fetch --depth 1 origin ec784aa5e7c993f341788901a544722d76882db2
           git checkout -q FETCH_HEAD
-          echo "=== process-group.js broker.postMessage start ==="
-          grep -rn -C 12 "broker.postMessage" lib/browser/process-group.js | tail -n 45
-          echo "=== server-worker.js worker.postMessage ==="
-          grep -rn -C 12 "worker.postMessage" lib/browser/server-worker.js | head -n 45
-          echo "=== core.c INT3 / bindNativeDxgkFeaturePC / pulmu ==="
-          grep -rn -C 5 "builtin_leaf_context\|pulmu_code_changed" lib/process/ | head -n 50
-          echo "=== lib/browser/run.js kernelbase handling ==="
-          grep -rn -C 5 "kernelbase" lib/browser/run.js | head -n 50
+          echo "=== IMPORT_COUNT / gates in lib/process/ ==="
+          grep -rn -C 4 "IMPORT_COUNT\|gates" lib/process/core.c | head -n 55
+          echo "=== pulmu AOT page lookup in lib/browser/ ==="
+          grep -rn -C 6 "pulmu_code_changed\|pulmuCodeChanged\|aot" lib/browser/ | head -n 55
+          echo "=== run.js export forwarder / MulDiv / kernelbase ==="
+          grep -rn -C 6 "kernelbase.dll" lib/browser/run.js | head -n 50
