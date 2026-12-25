@@ -12,53 +12,22 @@ jobs:
   inspect-execute:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect disjukr/execute muldiv browser test, builtin-leaf, and HTTP asset loading (read-only)
+      - name: Inspect process-group.js, server-worker.js fetch logic, and core.c dispatch hooks (read-only)
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          git rev-parse HEAD
-          echo "=== lib/tests/muldiv/README.md ==="
-          cat lib/tests/muldiv/README.md 2>/dev/null || true
-          echo "=== lib/tests/muldiv/browser.html ==="
-          cat lib/tests/muldiv/browser.html 2>/dev/null || true
-          echo "=== lib/tests/muldiv/check-browser.mjs ==="
-          cat lib/tests/muldiv/check-browser.mjs 2>/dev/null || true
-          echo "=== lib/browser/amd64-libraries.js ==="
-          cat lib/browser/amd64-libraries.js 2>/dev/null || true
-          echo "=== grep bindBuiltinLeaves in lib/ ==="
-          grep -rn "bindBuiltinLeaves" lib/ 2>/dev/null || true
-          echo "=== lib/process/builtin-leaf.h (head 140) ==="
-          head -n 140 lib/process/builtin-leaf.h 2>/dev/null || true
-          echo "=== grep fetch( in lib/browser/ ==="
-          grep -rn "fetch(" lib/browser/ 2>/dev/null | head -n 60 || true
-          echo "=== lib/tests/pulmu-moonbit.mjs (head 100) ==="
-          head -n 100 lib/tests/pulmu-moonbit.mjs 2>/dev/null || true
-
-  build-execute-probe:
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Clone disjukr/execute at pinned SHA (read-only)
-        run: |
-          git clone --filter=blob:none https://github.com/disjukr/execute.git /tmp/disjukr-execute
-          cd /tmp/disjukr-execute
-          git checkout ec784aa5e7c993f341788901a544722d76882db2
-          git submodule update --init --depth 1 vendor/wine vendor/unkernel vendor/freetype
-
-      - name: Setup mise toolchain from disjukr/execute
-        uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db
-        with:
-          working_directory: /tmp/disjukr-execute
-
-      - name: Install JS deps and build disjukr/execute
-        run: |
-          cd /tmp/disjukr-execute
-          pnpm install --frozen-lockfile
-          time node lib/build.js /tmp/execute-out
-          echo "=== Built assets inventory ==="
-          find /tmp/execute-out/assets -type f -printf "%s\t%P\n" | sort -rn
-          echo "=== Total bytes in assets ==="
-          du -sb /tmp/execute-out/assets
-          which google-chrome chromium chromium-browser || true
+          echo "=== lib/browser/process-group.js (head 140) ==="
+          head -n 140 lib/browser/process-group.js 2>/dev/null || true
+          echo "=== lib/browser/server-worker.js (lines 370-445) ==="
+          sed -n '370,445p' lib/browser/server-worker.js 2>/dev/null || true
+          echo "=== grep bindWineWin32uPC / builtin_leaf in lib/process/core.c ==="
+          grep -n "bindWineWin32uPC\|builtin_leaf\|bindNativeSyscallPC\|callPulmu\|MulDiv" lib/process/core.c 2>/dev/null | head -n 60 || true
+          echo "=== lib/process/core.c around bindNativeSyscallPC ==="
+          LINE=$(grep -n "bindNativeSyscallPC" lib/process/core.c | head -n 1 | cut -d: -f1)
+          if [ -n "$LINE" ]; then
+            START=$((LINE - 10)); END=$((LINE + 50))
+            sed -n "${START},${END}p" lib/process/core.c
+          fi
 
   typecheck-test-and-e2e:
     runs-on: ubuntu-latest
