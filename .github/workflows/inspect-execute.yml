@@ -6,20 +6,20 @@ jobs:
   inspect:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect native PC hook + Pulmu + options plumbing
+      - name: Inspect MulDiv export, CPU_BREAKPOINT, and options plumbing
         run: |
           mkdir -p /tmp/ex && cd /tmp/ex
           git init -q
           git remote add origin https://github.com/disjukr/execute.git
           git fetch --depth 1 origin ec784aa5e7c993f341788901a544722d76882db2
           git checkout -q FETCH_HEAD
-          echo "=== native_dxgk_feature_pc in lib/ ==="
-          grep -rn -C 8 "native_dxgk_feature_pc\|bindNativeDxgkFeaturePC" lib/
-          echo "=== lib/process/builtin-leaf.h (first 90 lines) ==="
-          head -n 90 lib/process/builtin-leaf.h
-          echo "=== lib/browser/run.js around 5195-5260 ==="
-          sed -n '5195,5260p' lib/browser/run.js
-          echo "=== lib/browser/run.js around 4235-4270 (wasm imports) ==="
-          sed -n '4235,4270p' lib/browser/run.js
-          echo "=== lib/browser/process-worker.js (lines 200-260) ==="
-          sed -n '200,260p' lib/browser/process-worker.js
+          echo "=== MulDiv in lib/ ==="
+          grep -rn "MulDiv" lib/ | head -n 40
+          echo "=== core.c CPU_BREAKPOINT (3995-4045) ==="
+          sed -n '3995,4045p' lib/process/core.c
+          echo "=== run.js export lookup / kernelbase / kernel32 (5140-5200) ==="
+          sed -n '5140,5200p' lib/browser/run.js
+          echo "=== process-group.js postMessage start to server-worker ==="
+          grep -rn -C 8 "kind.*start\|postMessage({kind:" lib/browser/process-group.js | head -n 60
+          echo "=== server-worker.js spawn process-worker ==="
+          grep -rn -C 8 "process-worker.js" lib/browser/server-worker.js | head -n 60
