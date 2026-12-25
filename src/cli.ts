@@ -237,7 +237,9 @@ export async function main(args: string[]): Promise<number> {
       const executeOutDir = getFlag(args, "--execute-out");
       const probeExePath = getFlag(args, "--pe");
       const probeHelperDllPath = getFlag(args, "--helper-dll");
+      const probeBranchBDllPath = getFlag(args, "--branch-b-dll");
       const specializedDistDir = getFlag(args, "--dist-spec");
+      const planPath = getFlag(args, "--plan");
       if (!executeOutDir || !probeExePath || !probeHelperDllPath || !specializedDistDir) {
         throw new Error(
           "Missing required flags: --execute-out, --pe, --helper-dll, --dist-spec",
@@ -246,17 +248,22 @@ export async function main(args: string[]): Promise<number> {
       const trialsCold = Number(getFlag(args, "--trials-cold") ?? "3");
       const trialsWarm = Number(getFlag(args, "--trials-warm") ?? "3");
       const chromeBin = getFlag(args, "--chrome-bin");
+      const wineBin = getFlag(args, "--wine-bin");
       const skipNegativeTests = hasFlag(args, "--skip-negative-tests");
       const report = await runBrowserEvalSuite({
         executeOutDir,
         probeExePath,
         probeHelperDllPath,
+        probeBranchBDllPath,
         specializedDistDir,
+        planPath,
         trialsCold,
         trialsWarm,
         chromeBin,
+        wineBin,
         skipNegativeTests,
       });
+      // Always persist report JSON before returning non-zero on failure
       writeOut(getFlag(args, "--out"), serializeCanonicalJson(report));
       return report.allPassed ? 0 : 1;
     }

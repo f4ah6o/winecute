@@ -12,6 +12,13 @@ import { SpecializedDeliveryAdapter, verifyPackedDir } from "../src/verify/verif
 import { runPeTrace, serializeTraceJsonl, parseTraceJsonlWithMeta } from "../src/trace/tracer.ts";
 import { runDiagnosticSuite } from "../src/bench/bench.ts";
 import { startDeliveryServer } from "../src/browser/delivery-server.ts";
+import {
+  judgeNegativeTest,
+  judgeNormalTrial,
+  judgePlannedSchedule,
+  parseAndValidateProbeOutput,
+} from "../src/browser/eval-judge.ts";
+import type { ReferenceOracle } from "../src/browser/eval-judge.ts";
 import { main as runCli } from "../src/cli.ts";
 import {
   loadAndValidateCapabilities,
@@ -616,4 +623,207 @@ test("delivery-server enforces COOP/COEP, strict HTTP 404 for excluded DLLs, and
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("P0-A eval-judge rejects missing/duplicate/mismatched checksum, trialId, call count, trailing errors, and unexpected 404", () => {
+  const oracle: ReferenceOracle = {
+    inputKey: "42:100000:a",
+    seed: 42,
+    iterations: 100000,
+    branch: "a",
+    exitCode: 0,
+    checksum: "0xdeadbeef",
+    muldivCalls: 100000,
+    doneMarkerSeen: true,
+    wineBin: "wine",
+    peSha256: "abc",
+  };
+  const goodStdout = [
+    "WINECUTE_PROBE_START TRIAL_ID=t1 SEED=42 ITERATIONS=100000 BRANCH=a",
+    "MULDIV_CALLS=100000",
+    "CHECKSUM=0xDEADBEEF",
+    "WINECUTE_PROBE_DONE",
+  ].join("\n");
+
+  const baseTrial = {
+    trialId: "t1",
+    condition: "B_winecute_delivery",
+    cacheState: "cold" as const,
+    branch: "a" as const,
+    trialIndex: 1,
+    exitCode: 0,
+    timedOut: false,
+    workerErrors: [],
+    stdout: goodStdout,
+    failure: null,
+    firstResponseMs: 12.3,
+    serverTransfer: {
+      requests: 5,
+      okCount: 5,
+      notFoundCount: 0,
+      bytesSent: 1000,
+      filesServed: ["/assets/kernelbase.dll"],
+      filesNotFound: [],
+      fallbackToFullCount: 0,
+    },
+    muldivWasmCalls: 0,
+    expectedMuldivWasmCalls: 0,
+  };
+
+  // Valid normalized uppercase checksum passes
+  const passRes = judgeNormalTrial(baseTrial, oracle);
+  assert.equal(passRes.ok, true);
+  assert.equal(passRes.parsed.checksum, "0xdeadbeef");
+
+  // Missing checksum fails even with exit 0 + WINECUTE_PROBE_DONE
+  const noChecksum = judgeNormalTrial(
+    { ...baseTrial, stdout: goodStdout.replace("CHECKSUM=0xDEADBEEF\n", "") },
+    oracle,
+  );
+  assert.equal(noChecksum.ok, false);
+  assert.ok(noChecksum.reasons.includes("MISSING_CHECKSUM"));
+
+  // Wrong checksum fails
+  const wrongChecksum = judgeNormalTrial(
+    { ...baseTrial, stdout: goodStdout.replace("0xDEADBEEF", "0x00000001") },
+    oracle,
+  );
+  assert.equal(wrongChecksum.ok, false);
+  assert.ok(wrongChecksum.reasons.some((r) => r.startsWith("CHECKSUM_MISMATCH")));
+
+  // Duplicate checksum fails
+  const dupChecksum = judgeNormalTrial(
+    { ...baseTrial, stdout: goodStdout + "\nCHECKSUM=0xdeadbeef" },
+    oracle,
+  );
+  assert.equal(dupChecksum.ok, false);
+  assert.ok(dupChecksum.reasons.some((r) => r.startsWith("DUPLICATE_CHECKSUM")));
+
+  // Trailing error after WINECUTE_PROBE_DONE fails
+  const trailingErr = judgeNormalTrial(
+    { ...baseTrial, stdout: goodStdout + "\nERROR: late crash" },
+    oracle,
+  );
+  assert.equal(trailingErr.ok, false);
+  assert.ok(trailingErr.reasons.some((r) => r.startsWith("TRAILING_ERROR_AFTER_DONE")));
+
+  // Wrong trial ID fails
+  const wrongTid = judgeNormalTrial(
+    { ...baseTrial, stdout: goodStdout.replace("TRIAL_ID=t1", "TRIAL_ID=other") },
+    oracle,
+  );
+  assert.equal(wrongTid.ok, false);
+  assert.ok(wrongTid.reasons.some((r) => r.startsWith("TRIAL_ID_MISMATCH")));
+
+  // Unexpected HTTP 404 on normal run fails
+  const unexp404 = judgeNormalTrial(
+    {
+      ...baseTrial,
+      serverTransfer: { ...baseTrial.serverTransfer, notFoundCount: 1, filesNotFound: ["/assets/foo.dll"] },
+    },
+    oracle,
+  );
+  assert.equal(unexp404.ok, false);
+  assert.ok(unexp404.reasons.some((r) => r.startsWith("UNEXPECTED_HTTP_404")));
+
+  // Schedule check rejects missing trials, failed warmups, and skipped negative tests
+  const schedFail = judgePlannedSchedule({
+    expectedTrialKeys: ["A:cold:a:1", "B:cold:a:1"],
+    actualTrialKeys: ["A:cold:a:1"],
+    trialPassFlags: [true],
+    warmups: [{ key: "A:warm", ok: false, error: "timeout" }],
+    requiredNegativeTestNames: ["missing_required_kernelbase_dll"],
+    negativeTests: [],
+    skipNegativeTests: true,
+    isDiagnosticSubset: false,
+    oracleOk: true,
+  });
+  assert.equal(schedFail.allPassed, false);
+  assert.equal(schedFail.integratedPassEligible, false);
+  assert.ok(schedFail.reasons.includes("MISSING_TRIAL:B:cold:a:1"));
+  assert.ok(schedFail.reasons.some((r) => r.startsWith("WARMUP_FAILED")));
+  assert.ok(schedFail.reasons.includes("NEGATIVE_TESTS_SKIPPED"));
+});
+
+test("P0-B eval-judge rejects unrelated infra/timeout/wrong-status errors on every negative test", () => {
+  const specs = [
+    {
+      name: "missing_required_kernelbase_dll",
+      expectSuccess: false,
+      expectedPhase: "asset_fetch" as const,
+      expectedErrorCode: "HTTP_404",
+      expectedTargetUrl: "/assets/kernelbase.dll",
+      expectedHttpStatus: 404,
+      requireConditionAPassed: true,
+    },
+    {
+      name: "corrupted_kernelbase_dll_hash_mismatch",
+      expectSuccess: false,
+      expectedPhase: "hash_verify" as const,
+      expectedErrorCode: "HASH_MISMATCH",
+      expectedTargetUrl: "/assets/kernelbase.dll",
+      expectedHttpStatus: 200,
+    },
+    {
+      name: "corrupted_manifest_json",
+      expectSuccess: false,
+      expectedPhase: "manifest_parse" as const,
+      expectedErrorCode: "INVALID_MANIFEST_JSON",
+      expectedTargetUrl: "/manifest.v1.json",
+      expectedHttpStatus: 200,
+    },
+    {
+      name: "branch_b_missing_dll_guest_loadlibrary_fail",
+      expectSuccess: false,
+      expectedPhase: "guest_exec" as const,
+      expectedErrorCode: "GUEST_LOADLIBRARY_FAILED",
+      expectedGuestExitCode: 6,
+      expectedGuestOutputSubstring: "ERROR: failed to load probe_branch_b.dll",
+    },
+  ];
+
+  for (const spec of specs) {
+    // Unrelated CDP/timeout crash MUST NOT pass any negative test
+    const timeoutRes = judgeNegativeTest(spec, {
+      trialId: "neg_test",
+      trialOk: false,
+      exitCode: -1,
+      stdout: "",
+      failure: { phase: "timeout", errorCode: "TIMEOUT", targetUrl: null, httpStatus: null, message: "timeout" },
+      serverNotFoundUrls: [],
+      server200Urls: [],
+      conditionAPassed: true,
+    });
+    assert.equal(timeoutRes.passed, false, `Timeout must fail negative test ${spec.name}`);
+
+    const cdpRes = judgeNegativeTest(spec, {
+      trialId: "neg_test",
+      trialOk: false,
+      exitCode: -1,
+      stdout: "",
+      failure: { phase: "cdp", errorCode: "CDP_ERROR", targetUrl: null, httpStatus: null, message: "disconnect" },
+      serverNotFoundUrls: [],
+      server200Urls: [],
+      conditionAPassed: true,
+    });
+    assert.equal(cdpRes.passed, false, `CDP error must fail negative test ${spec.name}`);
+  }
+
+  // Corrupted DLL test MUST FAIL if server returned 404 instead of 200 + HASH_MISMATCH
+  const wrong404 = judgeNegativeTest(specs[1]!, {
+    trialId: "neg_corrupt",
+    trialOk: false,
+    exitCode: -1,
+    stdout: "",
+    failure: {
+      phase: "asset_fetch",
+      errorCode: "HTTP_404",
+      targetUrl: "/assets/kernelbase.dll",
+      httpStatus: 404,
+      message: "404",
+    },
+    serverNotFoundUrls: ["/assets/kernelbase.dll"],
+    server200Urls: [],
+  });
+  assert.equal(wrong404.passed, false);
 });

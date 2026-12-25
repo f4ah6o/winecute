@@ -3,8 +3,22 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { sha256Bytes } from "../inventory/inventory.ts";
+import type { DeliveryPlanV1 } from "../plan/planner.ts";
 import { startDeliveryServer } from "./delivery-server.ts";
-import type { DeliveryMode, DeliveryServerOptions } from "./delivery-server.ts";
+import type { AssetProvenanceRecord, DeliveryMode, DeliveryServerOptions } from "./delivery-server.ts";
+import {
+  judgeNegativeTest,
+  judgeNormalTrial,
+  judgePlannedSchedule,
+  parseAndValidateProbeOutput,
+} from "./eval-judge.ts";
+import type {
+  NegativeTestExpectation,
+  NegativeTestJudgment,
+  ReferenceOracle,
+  StructuredFailure,
+} from "./eval-judge.ts";
 
 interface CdpWebSocket {
   addEventListener: (type: string, listener: (ev: { data?: string }) => void) => void;
@@ -16,18 +30,33 @@ interface CdpWebSocketCtor {
   new (url: string): CdpWebSocket;
 }
 
+export interface BrowserNetworkRecord {
+  sessionId: string;
+  requestId: string;
+  url: string;
+  status: number | null;
+  fromDiskCache: boolean;
+  encodedDataLength: number;
+  failed: boolean;
+}
+
 export interface ChromiumTrialResult {
+  trialId: string;
   condition: string;
   deliveryMode: DeliveryMode;
   cacheState: "cold" | "warm";
+  branch: "a" | "b";
   trialIndex: number;
   ok: boolean;
-  error: string | null;
+  judgmentReasons: string[];
+  failure: StructuredFailure | null;
+  workerErrors: string[];
   exitCode: number;
   checksum: string | null;
   muldivCalls: number | null;
   muldivWasmCalls: number;
   doneMarkerSeen: boolean;
+  deliveryPrepMs: number | null;
   firstResponseMs: number | null;
   guestDurationMs: number | null;
   totalPageMs: number | null;
@@ -40,33 +69,32 @@ export interface ChromiumTrialResult {
     bytesSent: number;
     filesServed: string[];
     filesNotFound: string[];
+    fallbackToFullCount: number;
   };
   browserTransfer: {
     requests: number;
-    encodedBytes: number;
+    encodedBytesWithHeaders: number;
     cachedRequests: number;
     failedRequests: number;
+    reconciledWithServer: boolean;
+    records: BrowserNetworkRecord[];
   };
   stdoutSnippet: string;
 }
 
-export interface NegativeTestResult {
-  name: string;
-  passed: boolean;
-  expected: string;
-  actual: string;
-  http404Observed: boolean;
-  details: Record<string, unknown>;
-}
-
 export interface BrowserEvalReport {
-  schemaVersion: 1;
-  kind: "chromium_execute_eval";
+  schemaVersion: 2;
+  kind: "chromium_execute_smoke_ab" | "chromium_execute_integrated_abcd";
+  integratedPassEligible: boolean;
   timestamp: string;
   chromeBin: string;
   chromeVersion: string;
   executeOutDir: string;
   specializedDistDir: string;
+  referenceOracles: Record<string, ReferenceOracle>;
+  oracleErrors: string[];
+  warmups: Array<{ key: string; ok: boolean; error: string | null; cachedRequestsOnNext?: number }>;
+  provenance: AssetProvenanceRecord[];
   trials: ChromiumTrialResult[];
   summary: Record<
     string,
@@ -74,15 +102,18 @@ export interface BrowserEvalReport {
       count: number;
       passCount: number;
       failCount: number;
-      medianServerBytes: number;
+      medianServerBodyBytes: number;
       medianBrowserEncodedBytes: number;
+      medianCachedRequests: number;
+      medianDeliveryPrepMs: number | null;
       medianFirstResponseMs: number | null;
       medianGuestDurationMs: number | null;
       medianTotalWallClockMs: number;
       checksums: string[];
     }
   >;
-  negativeTests: NegativeTestResult[];
+  negativeTests: NegativeTestJudgment[];
+  scheduleReasons: string[];
   allPassed: boolean;
 }
 
@@ -105,7 +136,83 @@ function findChromeBinary(explicitBin?: string): { bin: string; version: string 
   throw new Error(`No Chromium/Chrome binary found (tried: ${candidates.join(", ")})`);
 }
 
-async function waitFor<T>(fn: () => Promise<T | null | undefined | false>, timeoutMs: number, intervalMs = 50): Promise<T> {
+function findWineBinary(explicitBin?: string): string {
+  const candidates = [
+    explicitBin,
+    process.env.WINECUTE_WINE_BIN,
+    "wine64",
+    "wine",
+    "/usr/lib/wine/wine64",
+  ].filter((v): v is string => Boolean(v));
+
+  for (const bin of candidates) {
+    const res = spawnSync(bin, ["--version"], { encoding: "utf8" });
+    if (res.status === 0) {
+      return bin;
+    }
+  }
+  throw new Error(`No Wine binary found for reference oracle (tried: ${candidates.join(", ")})`);
+}
+
+export function runHostWineOracle(params: {
+  pePath: string;
+  seed: number;
+  iterations: number;
+  branch: "a" | "b";
+  wineBin?: string;
+}): ReferenceOracle {
+  const wineBin = findWineBinary(params.wineBin);
+  const absPe = path.resolve(params.pePath);
+  const peSha256 = sha256Bytes(new Uint8Array(readFileSync(absPe)));
+  const oracleTrialId = `oracle_${params.branch}`;
+  const res = spawnSync(
+    wineBin,
+    [absPe, String(params.seed), String(params.iterations), params.branch, oracleTrialId],
+    {
+      cwd: path.dirname(absPe),
+      env: { ...process.env, WINEDEBUG: "-all" },
+      encoding: "utf8",
+      timeout: 30_000,
+    },
+  );
+  if (res.error) {
+    throw new Error(`Host Wine oracle spawn error: ${res.error.message}`);
+  }
+  if (res.status !== 0) {
+    throw new Error(
+      `Host Wine oracle failed for branch=${params.branch} (exit=${res.status}, stderr=${(res.stderr ?? "").slice(0, 300)})`,
+    );
+  }
+  const parsed = parseAndValidateProbeOutput(res.stdout ?? "", oracleTrialId);
+  if (!parsed.valid || !parsed.checksum || parsed.muldivCalls === null) {
+    throw new Error(
+      `Host Wine oracle output invalid for branch=${params.branch}: ${parsed.reasons.join(", ")}`,
+    );
+  }
+  if (parsed.muldivCalls !== params.iterations) {
+    throw new Error(
+      `Host Wine oracle MulDiv count mismatch: expected=${params.iterations}, actual=${parsed.muldivCalls}`,
+    );
+  }
+  return {
+    inputKey: `${params.seed}:${params.iterations}:${params.branch}`,
+    seed: params.seed,
+    iterations: params.iterations,
+    branch: params.branch,
+    exitCode: 0,
+    checksum: parsed.checksum,
+    muldivCalls: parsed.muldivCalls,
+    doneMarkerSeen: true,
+    wineBin,
+    peSha256,
+  };
+}
+
+async function waitFor<T>(
+  fn: () => Promise<T | null | undefined | false>,
+  timeoutMs: number,
+  intervalMs = 50,
+): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const val = await fn();
@@ -122,21 +229,6 @@ function median(values: number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
-function parseProbeStdout(stdout: string): {
-  checksum: string | null;
-  muldivCalls: number | null;
-  doneMarkerSeen: boolean;
-} {
-  const checksumMatch = stdout.match(/CHECKSUM=(0x[0-9a-fA-F]+)/);
-  const muldivMatch = stdout.match(/MULDIV_CALLS=(\d+)/);
-  const doneMarkerSeen = stdout.includes("WINECUTE_PROBE_DONE");
-  return {
-    checksum: checksumMatch ? checksumMatch[1]!.toLowerCase() : null,
-    muldivCalls: muldivMatch ? Number(muldivMatch[1]) : null,
-    doneMarkerSeen,
-  };
-}
-
 interface CdpSession {
   send: (method: string, params?: Record<string, unknown>, sessionId?: string) => Promise<Record<string, unknown>>;
   onEvent: (handler: (method: string, params: Record<string, unknown>, sessionId?: string) => void) => void;
@@ -150,8 +242,15 @@ async function connectCdp(wsUrl: string): Promise<CdpSession> {
   }
   const ws = new WebSocketImpl(wsUrl);
   await new Promise<void>((resolve, reject) => {
-    ws.addEventListener("open", () => resolve());
-    ws.addEventListener("error", () => reject(new Error(`CDP WebSocket error connecting to ${wsUrl}`)));
+    const timer = setTimeout(() => reject(new Error(`CDP connect timeout: ${wsUrl}`)), 10_000);
+    ws.addEventListener("open", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    ws.addEventListener("error", () => {
+      clearTimeout(timer);
+      reject(new Error(`CDP WebSocket error connecting to ${wsUrl}`));
+    });
   });
 
   let nextId = 0;
@@ -189,7 +288,20 @@ async function connectCdp(wsUrl: string): Promise<CdpSession> {
     send: (method, params, sessionId) =>
       new Promise((resolve, reject) => {
         const id = ++nextId;
-        pending.set(id, { resolve, reject });
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`CDP method timeout: ${method}`));
+        }, 15_000);
+        pending.set(id, {
+          resolve: (v) => {
+            clearTimeout(timer);
+            resolve(v);
+          },
+          reject: (e) => {
+            clearTimeout(timer);
+            reject(e);
+          },
+        });
         const payload: Record<string, unknown> = { id, method };
         if (params) payload.params = params;
         if (sessionId) payload.sessionId = sessionId;
@@ -209,17 +321,21 @@ async function connectCdp(wsUrl: string): Promise<CdpSession> {
 }
 
 export async function runSingleChromiumTrial(params: {
+  trialId: string;
   chromeBin: string;
   baseUrl: string;
   condition: string;
   deliveryMode: DeliveryMode;
   cacheState: "cold" | "warm";
+  branch: "a" | "b";
   trialIndex: number;
   profileDir: string;
+  oracle?: ReferenceOracle;
+  expectedMuldivWasmCalls?: number;
   timeoutMs?: number;
   summarizeServer: () => ChromiumTrialResult["serverTransfer"];
   resetServerLog: () => void;
-}): Promise<ChromiumTrialResult> {
+}): Promise<{ trial: ChromiumTrialResult; fullStdout: string }> {
   const timeoutMs = params.timeoutMs ?? 90_000;
   params.resetServerLog();
 
@@ -248,10 +364,8 @@ export async function runSingleChromiumTrial(params: {
   });
 
   let cdp: CdpSession | null = null;
-  let browserRequests = 0;
-  let browserEncodedBytes = 0;
-  let browserCachedRequests = 0;
-  let browserFailedRequests = 0;
+  const networkRecords = new Map<string, BrowserNetworkRecord>();
+  const cdpWorkerErrors: string[] = [];
 
   try {
     const activePortPath = path.join(params.profileDir, "DevToolsActivePort");
@@ -274,45 +388,92 @@ export async function runSingleChromiumTrial(params: {
     cdp = await connectCdp(pageTarget.webSocketDebuggerUrl);
 
     const attachedSessions = new Set<string>();
-    cdp.onEvent((method, evParams) => {
+    cdp.onEvent((method, evParams, sessionId) => {
+      const sid = sessionId ?? "page";
       if (method === "Target.attachedToTarget") {
-        const sid = evParams.sessionId as string | undefined;
-        if (sid && !attachedSessions.has(sid)) {
-          attachedSessions.add(sid);
-          void cdp?.send("Network.enable", {}, sid).catch(() => {});
-          void cdp?.send("Runtime.runIfWaitingForDebugger", {}, sid).catch(() => {});
+        const childSid = evParams.sessionId as string | undefined;
+        if (childSid && !attachedSessions.has(childSid)) {
+          attachedSessions.add(childSid);
+          // Pause-before-start guarantees Network.enable completes before any worker fetch fires
+          void (async () => {
+            try {
+              await cdp?.send("Network.enable", {}, childSid);
+              await cdp?.send("Runtime.enable", {}, childSid);
+              if (params.cacheState === "cold") {
+                await cdp?.send("Network.setCacheDisabled", { cacheDisabled: true }, childSid);
+              }
+              await cdp?.send(
+                "Target.setAutoAttach",
+                { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
+                childSid,
+              );
+            } catch {
+              // worker may exit quickly
+            } finally {
+              await cdp?.send("Runtime.runIfWaitingForDebugger", {}, childSid).catch(() => {});
+            }
+          })();
         }
+      } else if (method === "Runtime.exceptionThrown") {
+        const details = evParams.exceptionDetails as { text?: string } | undefined;
+        cdpWorkerErrors.push(`cdp_exception(${sid}):${details?.text ?? "unknown"}`);
       } else if (method === "Network.requestWillBeSent") {
-        browserRequests++;
+        const reqId = String(evParams.requestId ?? "");
+        const req = evParams.request as { url?: string } | undefined;
+        const key = `${sid}:${reqId}`;
+        if (!networkRecords.has(key)) {
+          networkRecords.set(key, {
+            sessionId: sid,
+            requestId: reqId,
+            url: req?.url ?? "",
+            status: null,
+            fromDiskCache: false,
+            encodedDataLength: 0,
+            failed: false,
+          });
+        }
       } else if (method === "Network.responseReceived") {
-        const resp = evParams.response as { fromDiskCache?: boolean; status?: number } | undefined;
-        if (resp?.fromDiskCache) {
-          browserCachedRequests++;
+        const reqId = String(evParams.requestId ?? "");
+        const resp = evParams.response as { url?: string; fromDiskCache?: boolean; status?: number } | undefined;
+        const key = `${sid}:${reqId}`;
+        const rec = networkRecords.get(key) ?? {
+          sessionId: sid,
+          requestId: reqId,
+          url: resp?.url ?? "",
+          status: null,
+          fromDiskCache: false,
+          encodedDataLength: 0,
+          failed: false,
+        };
+        rec.status = typeof resp?.status === "number" ? resp.status : rec.status;
+        rec.fromDiskCache = Boolean(resp?.fromDiskCache);
+        if (rec.status !== null && rec.status >= 400) {
+          rec.failed = true;
         }
-        if (typeof resp?.status === "number" && resp.status >= 400) {
-          browserFailedRequests++;
-        }
+        networkRecords.set(key, rec);
       } else if (method === "Network.loadingFinished") {
+        const reqId = String(evParams.requestId ?? "");
         const len = evParams.encodedDataLength;
-        if (typeof len === "number" && len > 0) {
-          browserEncodedBytes += len;
+        const key = `${sid}:${reqId}`;
+        const rec = networkRecords.get(key);
+        if (rec && typeof len === "number" && len > 0) {
+          rec.encodedDataLength += len;
         }
       } else if (method === "Network.loadingFailed") {
-        browserFailedRequests++;
+        const reqId = String(evParams.requestId ?? "");
+        const key = `${sid}:${reqId}`;
+        const rec = networkRecords.get(key);
+        if (rec) rec.failed = true;
       }
     });
 
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
     await cdp.send("Network.enable");
-    if (params.cacheState === "cold") {
-      await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
-    } else {
-      await cdp.send("Network.setCacheDisabled", { cacheDisabled: false });
-    }
+    await cdp.send("Network.setCacheDisabled", { cacheDisabled: params.cacheState === "cold" });
     await cdp.send("Target.setAutoAttach", {
       autoAttach: true,
-      waitForDebuggerOnStart: false,
+      waitForDebuggerOnStart: true,
       flatten: true,
     });
 
@@ -321,42 +482,85 @@ export async function runSingleChromiumTrial(params: {
     const pageResult = await waitFor<{
       ok: boolean;
       exitCode: number;
-      error?: string;
+      failure: StructuredFailure | null;
+      workerErrors: string[];
       stdout: string;
+      deliveryPrepMs: number | null;
       firstResponseMs: number | null;
       guestDurationMs: number | null;
       totalPageMs: number | null;
       eagerDllCount: number;
       muldivWasmCalls: number;
-    }>(async () => {
-      const evalRes = await cdp!.send("Runtime.evaluate", {
-        expression: "window.__WINECUTE_RESULT__ ? JSON.stringify(window.__WINECUTE_RESULT__) : ''",
-        returnByValue: true,
-      });
-      const val = (evalRes.result as { value?: string } | undefined)?.value;
-      if (val && val.length > 0) {
-        return JSON.parse(val);
-      }
-      return null;
-    }, timeoutMs, 100);
+    }>(
+      async () => {
+        const evalRes = await cdp!.send("Runtime.evaluate", {
+          expression: "window.__WINECUTE_RESULT__ ? JSON.stringify(window.__WINECUTE_RESULT__) : ''",
+          returnByValue: true,
+        });
+        const val = (evalRes.result as { value?: string } | undefined)?.value;
+        if (val && val.length > 0) {
+          return JSON.parse(val);
+        }
+        return null;
+      },
+      timeoutMs,
+      100,
+    );
 
     const totalWallClockMs = performance.now() - wallStart;
-    const parsed = parseProbeStdout(pageResult.stdout ?? "");
     const serverTransfer = params.summarizeServer();
-    const trialOk = Boolean(pageResult.ok && pageResult.exitCode === 0 && parsed.doneMarkerSeen);
+    const recordsList = Array.from(networkRecords.values()).filter((r) =>
+      r.url.startsWith(params.baseUrl),
+    );
+    const encodedBytesWithHeaders = recordsList.reduce((acc, r) => acc + r.encodedDataLength, 0);
+    const cachedRequests = recordsList.filter((r) => r.fromDiskCache).length;
+    const failedRequests = recordsList.filter((r) => r.failed).length;
+    const allWorkerErrors = [...(pageResult.workerErrors ?? []), ...cdpWorkerErrors];
 
-    return {
+    // Reconcile server vs browser: on cold runs, browser encoded bytes (with headers) should be >= server body bytes
+    // (or within tolerance when workers close); on warm runs, cachedRequests > 0 reduces server bytes.
+    const reconciledWithServer =
+      params.cacheState === "warm"
+        ? cachedRequests > 0 || recordsList.length >= serverTransfer.requests
+        : recordsList.length >= serverTransfer.okCount && encodedBytesWithHeaders >= serverTransfer.bytesSent;
+
+    const judgment = judgeNormalTrial(
+      {
+        trialId: params.trialId,
+        condition: params.condition,
+        cacheState: params.cacheState,
+        branch: params.branch,
+        trialIndex: params.trialIndex,
+        exitCode: pageResult.exitCode,
+        timedOut: false,
+        workerErrors: allWorkerErrors,
+        stdout: pageResult.stdout ?? "",
+        failure: pageResult.failure,
+        firstResponseMs: pageResult.firstResponseMs,
+        serverTransfer,
+        muldivWasmCalls: pageResult.muldivWasmCalls ?? 0,
+        expectedMuldivWasmCalls: params.expectedMuldivWasmCalls ?? 0,
+      },
+      params.oracle,
+    );
+
+    const trial: ChromiumTrialResult = {
+      trialId: params.trialId,
       condition: params.condition,
       deliveryMode: params.deliveryMode,
       cacheState: params.cacheState,
+      branch: params.branch,
       trialIndex: params.trialIndex,
-      ok: trialOk,
-      error: pageResult.error ?? (trialOk ? null : `exitCode=${pageResult.exitCode}, doneMarker=${parsed.doneMarkerSeen}`),
+      ok: judgment.ok,
+      judgmentReasons: judgment.reasons,
+      failure: pageResult.failure,
+      workerErrors: allWorkerErrors,
       exitCode: pageResult.exitCode,
-      checksum: parsed.checksum,
-      muldivCalls: parsed.muldivCalls,
+      checksum: judgment.parsed.checksum,
+      muldivCalls: judgment.parsed.muldivCalls,
       muldivWasmCalls: pageResult.muldivWasmCalls ?? 0,
-      doneMarkerSeen: parsed.doneMarkerSeen,
+      doneMarkerSeen: judgment.parsed.doneMarkerCount === 1,
+      deliveryPrepMs: pageResult.deliveryPrepMs,
       firstResponseMs: pageResult.firstResponseMs,
       guestDurationMs: pageResult.guestDurationMs,
       totalPageMs: pageResult.totalPageMs,
@@ -364,27 +568,47 @@ export async function runSingleChromiumTrial(params: {
       eagerDllCount: pageResult.eagerDllCount ?? 0,
       serverTransfer,
       browserTransfer: {
-        requests: browserRequests,
-        encodedBytes: browserEncodedBytes,
-        cachedRequests: browserCachedRequests,
-        failedRequests: browserFailedRequests,
+        requests: recordsList.length,
+        encodedBytesWithHeaders,
+        cachedRequests,
+        failedRequests,
+        reconciledWithServer,
+        records: recordsList,
       },
-      stdoutSnippet: (pageResult.stdout ?? "").slice(0, 400),
+      stdoutSnippet: (pageResult.stdout ?? "").slice(0, 500),
     };
+    return { trial, fullStdout: pageResult.stdout ?? "" };
   } catch (err) {
     const totalWallClockMs = performance.now() - wallStart;
-    return {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isTimeout = msg.includes("Timed out");
+    const failure: StructuredFailure = {
+      phase: isTimeout ? "timeout" : "cdp",
+      errorCode: isTimeout ? "TIMEOUT" : "CDP_ERROR",
+      targetUrl: null,
+      httpStatus: null,
+      message: `${msg} (chromeStderr=${chromeStderr.slice(0, 300)})`,
+    };
+    const recordsList = Array.from(networkRecords.values()).filter((r) =>
+      r.url.startsWith(params.baseUrl),
+    );
+    const trial: ChromiumTrialResult = {
+      trialId: params.trialId,
       condition: params.condition,
       deliveryMode: params.deliveryMode,
       cacheState: params.cacheState,
+      branch: params.branch,
       trialIndex: params.trialIndex,
       ok: false,
-      error: `${err instanceof Error ? err.message : String(err)} (chromeStderr=${chromeStderr.slice(0, 300)})`,
+      judgmentReasons: [`${failure.phase}:${failure.errorCode}`],
+      failure,
+      workerErrors: cdpWorkerErrors,
       exitCode: -1,
       checksum: null,
       muldivCalls: null,
       muldivWasmCalls: 0,
       doneMarkerSeen: false,
+      deliveryPrepMs: null,
       firstResponseMs: null,
       guestDurationMs: null,
       totalPageMs: null,
@@ -392,37 +616,129 @@ export async function runSingleChromiumTrial(params: {
       eagerDllCount: 0,
       serverTransfer: params.summarizeServer(),
       browserTransfer: {
-        requests: browserRequests,
-        encodedBytes: browserEncodedBytes,
-        cachedRequests: browserCachedRequests,
-        failedRequests: browserFailedRequests,
+        requests: recordsList.length,
+        encodedBytesWithHeaders: recordsList.reduce((acc, r) => acc + r.encodedDataLength, 0),
+        cachedRequests: recordsList.filter((r) => r.fromDiskCache).length,
+        failedRequests: recordsList.filter((r) => r.failed).length,
+        reconciledWithServer: false,
+        records: recordsList,
       },
       stdoutSnippet: "",
     };
+    return { trial, fullStdout: "" };
   } finally {
     cdp?.close();
     if (chrome.exitCode === null) {
       chrome.kill("SIGKILL");
-      await new Promise<void>((r) => chrome.once("exit", () => r()));
+      await Promise.race([
+        new Promise<void>((r) => chrome.once("exit", () => r())),
+        new Promise<void>((r) => setTimeout(r, 3000)),
+      ]);
     }
   }
 }
+
+const REQUIRED_DELIVERY_NEGATIVE_TESTS = [
+  "missing_required_kernelbase_dll",
+  "missing_required_probe_helper_dll",
+  "corrupted_kernelbase_dll_hash_mismatch",
+  "corrupted_manifest_json",
+  "missing_unused_optional_dll_succeeds",
+  "branch_b_missing_dll_guest_loadlibrary_fail",
+];
 
 export async function runBrowserEvalSuite(options: {
   executeOutDir: string;
   probeExePath: string;
   probeHelperDllPath: string;
+  probeBranchBDllPath?: string;
   specializedDistDir: string;
+  planPath?: string;
+  seed?: number;
+  iterations?: number;
   trialsCold?: number;
   trialsWarm?: number;
   chromeBin?: string;
+  wineBin?: string;
   skipNegativeTests?: boolean;
 }): Promise<BrowserEvalReport> {
   const { bin: chromeBin, version: chromeVersion } = findChromeBinary(options.chromeBin);
+  const seed = options.seed ?? 42;
+  const iterations = options.iterations ?? 100000;
   const trialsCold = options.trialsCold ?? 3;
   const trialsWarm = options.trialsWarm ?? 3;
+
+  // 1. Establish independent host Wine reference oracles for branch "a" and branch "b" BEFORE Chromium
+  const referenceOracles: Record<string, ReferenceOracle> = {};
+  const oracleErrors: string[] = [];
+  for (const branch of ["a", "b"] as const) {
+    try {
+      const oracle = runHostWineOracle({
+        pePath: options.probeExePath,
+        seed,
+        iterations,
+        branch,
+        wineBin: options.wineBin,
+      });
+      referenceOracles[oracle.inputKey] = oracle;
+    } catch (err) {
+      oracleErrors.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  const oracleA = referenceOracles[`${seed}:${iterations}:a`];
+  const oracleB = referenceOracles[`${seed}:${iterations}:b`];
+  const oracleOk = oracleErrors.length === 0 && Boolean(oracleA) && Boolean(oracleB);
+
   const trials: ChromiumTrialResult[] = [];
-  const negativeTests: NegativeTestResult[] = [];
+  const warmups: BrowserEvalReport["warmups"] = [];
+  const negativeTests: NegativeTestJudgment[] = [];
+  let provenance: AssetProvenanceRecord[] = [];
+
+  // Enumerate expected planned trials up front (P0-A)
+  const expectedTrialKeys: string[] = [];
+  for (const cond of ["A_upstream_execute_standard", "B_winecute_delivery"]) {
+    for (let i = 1; i <= trialsCold; i++) {
+      expectedTrialKeys.push(`${cond}:cold:a:${i}`);
+    }
+    for (let i = 1; i <= trialsWarm; i++) {
+      expectedTrialKeys.push(`${cond}:warm:a:${i}`);
+    }
+  }
+
+  // Stop immediately if independent host reference oracle failed
+  if (!oracleOk) {
+    const sched = judgePlannedSchedule({
+      expectedTrialKeys,
+      actualTrialKeys: [],
+      trialPassFlags: [],
+      warmups: [],
+      requiredNegativeTestNames: REQUIRED_DELIVERY_NEGATIVE_TESTS,
+      negativeTests: [],
+      skipNegativeTests: Boolean(options.skipNegativeTests),
+      isDiagnosticSubset: false,
+      oracleOk: false,
+    });
+    return {
+      schemaVersion: 2,
+      kind: "chromium_execute_smoke_ab",
+      integratedPassEligible: false,
+      timestamp: new Date().toISOString(),
+      chromeBin,
+      chromeVersion,
+      executeOutDir: path.resolve(options.executeOutDir),
+      specializedDistDir: path.resolve(options.specializedDistDir),
+      referenceOracles,
+      oracleErrors,
+      warmups,
+      provenance,
+      trials,
+      summary: {},
+      negativeTests,
+      scheduleReasons: sched.reasons,
+      allPassed: false,
+    };
+  }
 
   const runCondition = async (
     conditionName: string,
@@ -435,47 +751,70 @@ export async function runBrowserEvalSuite(options: {
       executeOutDir: options.executeOutDir,
       probeExePath: options.probeExePath,
       probeHelperDllPath: options.probeHelperDllPath,
+      probeBranchBDllPath: options.probeBranchBDllPath,
       specializedDistDir: mode === "specialized" ? options.specializedDistDir : undefined,
       cacheControl: cacheState === "warm" ? "public, max-age=3600" : "no-store",
     });
+
+    if (mode === "specialized" && provenance.length === 0) {
+      provenance = server.getProvenance();
+    }
 
     const sharedWarmProfile =
       cacheState === "warm" ? mkdtempSync(path.join(os.tmpdir(), `winecute-warm-${conditionName}-`)) : null;
 
     try {
-      // Warmup navigation to populate Chromium HTTP disk cache before measuring warm trials
       if (cacheState === "warm" && sharedWarmProfile) {
-        await runSingleChromiumTrial({
+        const warmupId = `warmup_${conditionName}`;
+        server.setTrialInput({ trialId: warmupId, seed, iterations, branch: "a" });
+        const { trial: warmRes } = await runSingleChromiumTrial({
+          trialId: warmupId,
           chromeBin,
           baseUrl: server.baseUrl,
           condition: `${conditionName}_warmup`,
           deliveryMode: mode,
           cacheState: "warm",
+          branch: "a",
           trialIndex: 0,
           profileDir: sharedWarmProfile,
+          oracle: oracleA,
           summarizeServer: server.summarizeTransfer,
           resetServerLog: server.resetTransferLog,
         });
+        warmups.push({
+          key: `${conditionName}:warm`,
+          ok: warmRes.ok,
+          error: warmRes.ok ? null : warmRes.judgmentReasons.join("; "),
+        });
+        if (!warmRes.ok) {
+          // Never reuse a failed warmup cache
+          return;
+        }
       }
 
       for (let i = 1; i <= count; i++) {
+        const trialId = `${conditionName}_${cacheState}_a_${i}`;
+        server.setTrialInput({ trialId, seed, iterations, branch: "a" });
         const profileDir =
           cacheState === "warm" && sharedWarmProfile
             ? sharedWarmProfile
             : mkdtempSync(path.join(os.tmpdir(), `winecute-cold-${conditionName}-${i}-`));
         try {
-          const tr = await runSingleChromiumTrial({
+          const { trial } = await runSingleChromiumTrial({
+            trialId,
             chromeBin,
             baseUrl: server.baseUrl,
             condition: conditionName,
             deliveryMode: mode,
             cacheState,
+            branch: "a",
             trialIndex: i,
             profileDir,
+            oracle: oracleA,
             summarizeServer: server.summarizeTransfer,
             resetServerLog: server.resetTransferLog,
           });
-          trials.push(tr);
+          trials.push(trial);
         } finally {
           if (cacheState === "cold") {
             rmSync(profileDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
@@ -490,169 +829,333 @@ export async function runBrowserEvalSuite(options: {
     }
   };
 
-  // Condition A: Unmodified Execute full baseline (cold + warm)
-  await runCondition("A_full_baseline", "full", "cold", trialsCold);
+  await runCondition("A_upstream_execute_standard", "full", "cold", trialsCold);
   if (trialsWarm > 0) {
-    await runCondition("A_full_baseline", "full", "warm", trialsWarm);
+    await runCondition("A_upstream_execute_standard", "full", "warm", trialsWarm);
   }
-
-  // Condition B: winecute specialized manifest-only HTTP delivery (cold + warm)
   await runCondition("B_winecute_delivery", "specialized", "cold", trialsCold);
   if (trialsWarm > 0) {
     await runCondition("B_winecute_delivery", "specialized", "warm", trialsWarm);
   }
 
-  // Section 6 Delivery Negative Tests
+  const conditionAPassed =
+    trials.some((t) => t.condition === "A_upstream_execute_standard") &&
+    trials.filter((t) => t.condition === "A_upstream_execute_standard").every((t) => t.ok);
+
+  // Check excluded DLLs in plan if planPath provided
+  const excludedInPlanSet = new Set<string>();
+  if (options.planPath && existsSync(options.planPath)) {
+    const plan = JSON.parse(readFileSync(options.planPath, "utf8")) as DeliveryPlanV1;
+    for (const f of plan.files) {
+      if (f.loadPhase === "excluded") {
+        excludedInPlanSet.add(f.relativePath.toLowerCase());
+      }
+    }
+  } else {
+    // Fallback check against manifest.v1.json: user32.dll is not in packed manifest
+    const manifestPath = path.join(options.specializedDistDir, "manifest.v1.json");
+    if (existsSync(manifestPath)) {
+      const m = JSON.parse(readFileSync(manifestPath, "utf8")) as { files: Array<{ relativePath: string }> };
+      const present = new Set(m.files.map((f) => f.relativePath.toLowerCase()));
+      if (!present.has("user32.dll")) {
+        excludedInPlanSet.add("user32.dll");
+      }
+    }
+  }
+
+  // Section 6 & Round 3 P0-B / P1 Negative Tests
   if (!options.skipNegativeTests) {
-    const runNegativeTrial = async (
-      name: string,
-      expected: string,
+    const runNegativeCase = async (
+      spec: NegativeTestExpectation,
       serverOpts: DeliveryServerOptions,
-      expectSuccess: boolean,
-      extraCheck?: (baseUrl: string, trial: ChromiumTrialResult) => Promise<{ ok: boolean; detail: string; saw404: boolean }>,
+      branch: "a" | "b",
+      extra?: {
+        diagnosticUrl?: string;
+        oracleForSuccess?: ReferenceOracle;
+        branchASucceeded?: boolean;
+        branchBSucceededOnNormal?: boolean;
+      },
     ): Promise<void> => {
-      const server = await startDeliveryServer(serverOpts);
-      const profileDir = mkdtempSync(path.join(os.tmpdir(), `winecute-neg-${name}-`));
+      const trialId = `neg_${spec.name}`;
+      const server = await startDeliveryServer({
+        ...serverOpts,
+        trialInput: { trialId, seed, iterations, branch },
+      });
+      const profileDir = mkdtempSync(path.join(os.tmpdir(), `winecute-neg-${spec.name}-`));
       try {
-        let extraSaw404 = false;
-        let extraDetail = "";
-        let extraOk = true;
-        const trial = await runSingleChromiumTrial({
+        const { trial, fullStdout } = await runSingleChromiumTrial({
+          trialId,
           chromeBin,
           baseUrl: server.baseUrl,
-          condition: `NEG_${name}`,
+          condition: `NEG_${spec.name}`,
           deliveryMode: serverOpts.mode,
           cacheState: "cold",
+          branch,
           trialIndex: 1,
           profileDir,
+          oracle: extra?.oracleForSuccess,
           summarizeServer: server.summarizeTransfer,
           resetServerLog: server.resetTransferLog,
         });
-        if (extraCheck) {
-          const chk = await extraCheck(server.baseUrl, trial);
-          extraOk = chk.ok;
-          extraDetail = chk.detail;
-          extraSaw404 = chk.saw404;
+
+        let diagnosticProbeStatus: number | null = null;
+        let diagnosticProbePolicy: string | null = null;
+        if (extra?.diagnosticUrl) {
+          // Issue diagnostic 404 probe AFTER guest trial completes so it is excluded from guest transfer bytes
+          const res = await fetch(`${server.baseUrl}${extra.diagnosticUrl}`);
+          diagnosticProbeStatus = res.status;
+          diagnosticProbePolicy = res.headers.get("x-winecute-policy");
         }
-        const passed = expectSuccess ? trial.ok && extraOk : !trial.ok && extraOk;
-        negativeTests.push({
-          name,
-          passed,
-          expected,
-          actual: `trial.ok=${trial.ok}, exitCode=${trial.exitCode}, error=${trial.error ?? "none"}${extraDetail ? `, ${extraDetail}` : ""}`,
-          http404Observed: trial.serverTransfer.notFoundCount > 0 || extraSaw404,
-          details: {
-            filesNotFound: trial.serverTransfer.filesNotFound,
-            checksum: trial.checksum,
-            doneMarkerSeen: trial.doneMarkerSeen,
-          },
+
+        const judged = judgeNegativeTest(spec, {
+          trialId,
+          trialOk: trial.ok,
+          exitCode: trial.exitCode,
+          stdout: fullStdout,
+          failure: trial.failure,
+          serverNotFoundUrls: trial.serverTransfer.filesNotFound,
+          server200Urls: trial.serverTransfer.filesServed,
+          conditionAPassed,
+          excludedInPlan: spec.requireExcludedInPlan
+            ? excludedInPlanSet.has(spec.requireExcludedInPlan.toLowerCase())
+            : undefined,
+          diagnosticProbeStatus,
+          diagnosticProbePolicy,
+          branchASucceeded: extra?.branchASucceeded,
+          branchBSucceededOnNormal: extra?.branchBSucceededOnNormal,
         });
+        negativeTests.push(judged);
       } finally {
         await server.close();
         rmSync(profileDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
       }
     };
 
-    // 1. Missing required runtime DLL (kernelbase.dll) -> HTTP 404 & fail (no silent fallback)
-    await runNegativeTrial(
-      "missing_required_kernelbase_dll",
-      "HTTP 404 for kernelbase.dll and guest execution fails without fallback",
+    // 1. Missing required kernelbase.dll -> 404 on /assets/kernelbase.dll, delivery rejected before launch
+    await runNegativeCase(
+      {
+        name: "missing_required_kernelbase_dll",
+        expectSuccess: false,
+        expectedPhase: "asset_fetch",
+        expectedErrorCode: "HTTP_404",
+        expectedTargetUrl: "/assets/kernelbase.dll",
+        expectedHttpStatus: 404,
+        requireConditionAPassed: true,
+      },
       {
         mode: "specialized",
         executeOutDir: options.executeOutDir,
         probeExePath: options.probeExePath,
         probeHelperDllPath: options.probeHelperDllPath,
+        probeBranchBDllPath: options.probeBranchBDllPath,
         specializedDistDir: options.specializedDistDir,
         omitAssets: ["kernelbase.dll"],
       },
-      false,
+      "a",
     );
 
-    // 2. Missing required dynamic helper DLL (probe_helper.dll) -> HTTP 404 & fail
-    await runNegativeTrial(
-      "missing_required_probe_helper_dll",
-      "HTTP 404 for probe_helper.dll and guest execution fails",
+    // 2. Missing required probe_helper.dll from HTTP delivery -> 404 on /probe_helper.dll
+    await runNegativeCase(
+      {
+        name: "missing_required_probe_helper_dll",
+        expectSuccess: false,
+        expectedPhase: "asset_fetch",
+        expectedErrorCode: "HTTP_404",
+        expectedTargetUrl: "/probe_helper.dll",
+        expectedHttpStatus: 404,
+      },
       {
         mode: "specialized",
         executeOutDir: options.executeOutDir,
         probeExePath: options.probeExePath,
         probeHelperDllPath: options.probeHelperDllPath,
+        probeBranchBDllPath: options.probeBranchBDllPath,
         specializedDistDir: options.specializedDistDir,
         omitAssets: ["probe_helper.dll"],
       },
-      false,
+      "a",
     );
 
-    // 3. Corrupted DLL (SHA-256 mismatch) -> browser rejects with HASH_MISMATCH
-    await runNegativeTrial(
-      "corrupted_kernelbase_dll_hash_mismatch",
-      "Browser detects SHA-256 mismatch on corrupted kernelbase.dll and fails",
+    // 3. Corrupted kernelbase.dll -> HTTP 200 + HASH_MISMATCH (404 MUST fail)
+    await runNegativeCase(
+      {
+        name: "corrupted_kernelbase_dll_hash_mismatch",
+        expectSuccess: false,
+        expectedPhase: "hash_verify",
+        expectedErrorCode: "HASH_MISMATCH",
+        expectedTargetUrl: "/assets/kernelbase.dll",
+        expectedHttpStatus: 200,
+      },
       {
         mode: "specialized",
         executeOutDir: options.executeOutDir,
         probeExePath: options.probeExePath,
         probeHelperDllPath: options.probeHelperDllPath,
+        probeBranchBDllPath: options.probeBranchBDllPath,
         specializedDistDir: options.specializedDistDir,
         corruptAsset: "kernelbase.dll",
       },
-      false,
+      "a",
     );
 
-    // 4. Corrupted manifest.v1.json -> browser rejects with INVALID_MANIFEST_JSON
-    await runNegativeTrial(
-      "corrupted_manifest_json",
-      "Browser rejects corrupted manifest.v1.json and fails",
+    // 4. Corrupted manifest.v1.json -> HTTP 200 + INVALID_MANIFEST_JSON
+    await runNegativeCase(
+      {
+        name: "corrupted_manifest_json",
+        expectSuccess: false,
+        expectedPhase: "manifest_parse",
+        expectedErrorCode: "INVALID_MANIFEST_JSON",
+        expectedTargetUrl: "/manifest.v1.json",
+        expectedHttpStatus: 200,
+      },
       {
         mode: "specialized",
         executeOutDir: options.executeOutDir,
         probeExePath: options.probeExePath,
         probeHelperDllPath: options.probeHelperDllPath,
+        probeBranchBDllPath: options.probeBranchBDllPath,
         specializedDistDir: options.specializedDistDir,
         corruptManifest: true,
       },
-      false,
+      "a",
     );
 
-    // 5. Missing unused optional DLL (user32.dll) -> server strictly returns 404 AND probe.exe succeeds
-    const baselineChecksum = trials.find((t) => t.condition === "A_full_baseline" && t.ok)?.checksum ?? null;
-    await runNegativeTrial(
-      "missing_unused_optional_dll_succeeds",
-      "Excluded optional user32.dll returns HTTP 404 while probe.exe succeeds with identical CHECKSUM",
+    // 5. Excluded optional DLL (user32.dll) -> separate diagnostic 404 + normal guest matches oracleA
+    await runNegativeCase(
+      {
+        name: "missing_unused_optional_dll_succeeds",
+        expectSuccess: true,
+        requireExcludedInPlan: "user32.dll",
+        requireDiagnostic404Url: "/assets/user32.dll",
+      },
       {
         mode: "specialized",
         executeOutDir: options.executeOutDir,
         probeExePath: options.probeExePath,
         probeHelperDllPath: options.probeHelperDllPath,
+        probeBranchBDllPath: options.probeBranchBDllPath,
         specializedDistDir: options.specializedDistDir,
       },
-      true,
-      async (baseUrl, trial) => {
-        const res = await fetch(`${baseUrl}/assets/user32.dll`);
-        const saw404 = res.status === 404;
-        const checksumMatches = baselineChecksum ? trial.checksum === baselineChecksum : Boolean(trial.checksum);
-        return {
-          ok: saw404 && checksumMatches,
-          saw404,
-          detail: `user32Status=${res.status}, checksumMatchesBaseline=${checksumMatches}`,
-        };
+      "a",
+      {
+        diagnosticUrl: "/assets/user32.dll",
+        oracleForSuccess: oracleA,
       },
+    );
+
+    // 6. P1 Branch-B-only DLL guest LoadLibrary test:
+    //    (a) Omit probe_branch_b.dll from guest FS ONLY -> branch "a" succeeds (control)
+    //    (b) Normal Condition B with probe_branch_b.dll present -> branch "b" succeeds matching oracleB
+    //    (c) Omit probe_branch_b.dll from guest FS ONLY -> branch "b" fails inside guest (exit 6 + LoadLibrary error)
+    let branchASucceeded = false;
+    let branchBSucceededOnNormal = false;
+    {
+      // Control 6a: branch a with probe_branch_b.dll omitted from guest FS
+      const srvA = await startDeliveryServer({
+        mode: "specialized",
+        executeOutDir: options.executeOutDir,
+        probeExePath: options.probeExePath,
+        probeHelperDllPath: options.probeHelperDllPath,
+        probeBranchBDllPath: options.probeBranchBDllPath,
+        specializedDistDir: options.specializedDistDir,
+        omitFromGuestFs: ["probe_branch_b.dll"],
+        trialInput: { trialId: "ctrl_branch_a_no_b_dll", seed, iterations, branch: "a" },
+      });
+      const profA = mkdtempSync(path.join(os.tmpdir(), "winecute-ctrl-a-"));
+      try {
+        const { trial: tA } = await runSingleChromiumTrial({
+          trialId: "ctrl_branch_a_no_b_dll",
+          chromeBin,
+          baseUrl: srvA.baseUrl,
+          condition: "CTRL_branch_a",
+          deliveryMode: "specialized",
+          cacheState: "cold",
+          branch: "a",
+          trialIndex: 1,
+          profileDir: profA,
+          oracle: oracleA,
+          summarizeServer: srvA.summarizeTransfer,
+          resetServerLog: srvA.resetTransferLog,
+        });
+        branchASucceeded = tA.ok;
+      } finally {
+        await srvA.close();
+        rmSync(profA, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+      }
+
+      // Control 6b: branch b with probe_branch_b.dll present
+      const srvB = await startDeliveryServer({
+        mode: "specialized",
+        executeOutDir: options.executeOutDir,
+        probeExePath: options.probeExePath,
+        probeHelperDllPath: options.probeHelperDllPath,
+        probeBranchBDllPath: options.probeBranchBDllPath,
+        specializedDistDir: options.specializedDistDir,
+        trialInput: { trialId: "ctrl_branch_b_normal", seed, iterations, branch: "b" },
+      });
+      const profB = mkdtempSync(path.join(os.tmpdir(), "winecute-ctrl-b-"));
+      try {
+        const { trial: tB } = await runSingleChromiumTrial({
+          trialId: "ctrl_branch_b_normal",
+          chromeBin,
+          baseUrl: srvB.baseUrl,
+          condition: "CTRL_branch_b",
+          deliveryMode: "specialized",
+          cacheState: "cold",
+          branch: "b",
+          trialIndex: 1,
+          profileDir: profB,
+          oracle: oracleB,
+          summarizeServer: srvB.summarizeTransfer,
+          resetServerLog: srvB.resetTransferLog,
+        });
+        branchBSucceededOnNormal = tB.ok;
+      } finally {
+        await srvB.close();
+        rmSync(profB, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+      }
+    }
+
+    await runNegativeCase(
+      {
+        name: "branch_b_missing_dll_guest_loadlibrary_fail",
+        expectSuccess: false,
+        expectedPhase: "guest_exec",
+        expectedErrorCode: "GUEST_LOADLIBRARY_FAILED",
+        expectedGuestExitCode: 6,
+        expectedGuestOutputSubstring: "ERROR: failed to load probe_branch_b.dll",
+      },
+      {
+        mode: "specialized",
+        executeOutDir: options.executeOutDir,
+        probeExePath: options.probeExePath,
+        probeHelperDllPath: options.probeHelperDllPath,
+        probeBranchBDllPath: options.probeBranchBDllPath,
+        specializedDistDir: options.specializedDistDir,
+        omitFromGuestFs: ["probe_branch_b.dll"],
+      },
+      "b",
+      { branchASucceeded, branchBSucceededOnNormal },
     );
   }
 
-  // Group summary by condition + cacheState
+  // Group summary
   const summary: BrowserEvalReport["summary"] = {};
   const keys = Array.from(new Set(trials.map((t) => `${t.condition}:${t.cacheState}`)));
   for (const key of keys) {
     const group = trials.filter((t) => `${t.condition}:${t.cacheState}` === key);
     const passed = group.filter((t) => t.ok);
+    const preps = passed.map((t) => t.deliveryPrepMs).filter((v): v is number => typeof v === "number");
     const firstResponses = passed.map((t) => t.firstResponseMs).filter((v): v is number => typeof v === "number");
     const guestDurations = passed.map((t) => t.guestDurationMs).filter((v): v is number => typeof v === "number");
     summary[key] = {
       count: group.length,
       passCount: passed.length,
       failCount: group.length - passed.length,
-      medianServerBytes: median(group.map((t) => t.serverTransfer.bytesSent)),
-      medianBrowserEncodedBytes: median(group.map((t) => t.browserTransfer.encodedBytes)),
+      medianServerBodyBytes: median(group.map((t) => t.serverTransfer.bytesSent)),
+      medianBrowserEncodedBytes: median(group.map((t) => t.browserTransfer.encodedBytesWithHeaders)),
+      medianCachedRequests: median(group.map((t) => t.browserTransfer.cachedRequests)),
+      medianDeliveryPrepMs: preps.length > 0 ? median(preps) : null,
       medianFirstResponseMs: firstResponses.length > 0 ? median(firstResponses) : null,
       medianGuestDurationMs: guestDurations.length > 0 ? median(guestDurations) : null,
       medianTotalWallClockMs: median(group.map((t) => t.totalWallClockMs)),
@@ -660,20 +1163,35 @@ export async function runBrowserEvalSuite(options: {
     };
   }
 
-  const allTrialsPassed = trials.length > 0 && trials.every((t) => t.ok);
-  const allNegPassed = negativeTests.every((n) => n.passed);
+  const sched = judgePlannedSchedule({
+    expectedTrialKeys,
+    actualTrialKeys: trials.map((t) => `${t.condition}:${t.cacheState}:${t.branch}:${t.trialIndex}`),
+    trialPassFlags: trials.map((t) => t.ok),
+    warmups,
+    requiredNegativeTestNames: REQUIRED_DELIVERY_NEGATIVE_TESTS,
+    negativeTests,
+    skipNegativeTests: Boolean(options.skipNegativeTests),
+    isDiagnosticSubset: trialsCold < 1,
+    oracleOk,
+  });
 
   return {
-    schemaVersion: 1,
-    kind: "chromium_execute_eval",
+    schemaVersion: 2,
+    kind: "chromium_execute_smoke_ab",
+    integratedPassEligible: sched.integratedPassEligible,
     timestamp: new Date().toISOString(),
     chromeBin,
     chromeVersion,
     executeOutDir: path.resolve(options.executeOutDir),
     specializedDistDir: path.resolve(options.specializedDistDir),
+    referenceOracles,
+    oracleErrors,
+    warmups,
+    provenance,
     trials,
     summary,
     negativeTests,
-    allPassed: allTrialsPassed && allNegPassed,
+    scheduleReasons: sched.reasons,
+    allPassed: sched.allPassed,
   };
 }
