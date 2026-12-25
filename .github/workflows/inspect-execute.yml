@@ -7,20 +7,18 @@ jobs:
   inspect:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect run.js browser imports, process-worker.js, and core.c translate/pulmu
+      - name: Inspect run.js map function and process-worker.js tail
         run: |
           mkdir -p /tmp/ex && cd /tmp/ex
           git init -q
           git remote add origin https://github.com/disjukr/execute.git
           git fetch --depth 1 origin ec784aa5e7c993f341788901a544722d76882db2
           git checkout -q FETCH_HEAD
-          echo "=== core.c pulmu_code_changed & translate ==="
-          grep -n "pulmu_code_changed\|translate(" lib/process/core.c | head -n 30
-          echo "=== run.js consoleWrite import ==="
-          grep -n -C 8 "consoleWrite" lib/browser/run.js | head -n 40
-          echo "=== run.js mapPe signature & kernelbase ==="
-          grep -n -C 8 "function mapPe\|kernelbase" lib/browser/run.js | head -n 45
-          echo "=== run.js root image mapPe call ==="
-          grep -n -C 6 "mapPe(" lib/browser/run.js | head -n 40
-          echo "=== process-worker.js ==="
-          cat -n lib/browser/process-worker.js | head -n 120
+          echo "=== run.js 5040-5095 ==="
+          sed -n '5040,5095p' lib/browser/run.js
+          echo "=== run.js 5220-5265 ==="
+          sed -n '5220,5265p' lib/browser/run.js
+          echo "=== run.js root image load ==="
+          grep -n -C 5 "mapImage\|loadImage\|imagePath" lib/browser/run.js | head -n 40
+          echo "=== process-worker.js tail ==="
+          tail -n 65 lib/browser/process-worker.js
