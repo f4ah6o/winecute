@@ -6,13 +6,19 @@ jobs:
   inspect-muldiv-dispatch:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect worker->broker->main message flow and core.c imports/exports
+      - name: Inspect pulmu AOT / page invalidation and exact patch context lines
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "=== process-worker.js tail ==="
-          tail -n 50 lib/browser/process-worker.js
-          echo "=== server-worker.js finish/exit ==="
-          grep -n -C 8 "kind: 'exit'\|kind:'exit'\|kind: \"exit\"" lib/browser/server-worker.js lib/browser/process-group.js | head -n 55
-          echo "=== core.c guest_write / vm_host / mapping_version ==="
-          grep -n "guest_can_access\|vm_host\|mapping_version" lib/process/core.c | head -n 30
+          echo "=== core.c lines 155-185 ==="
+          sed -n '155,185p' lib/process/core.c
+          echo "=== core.c lines 4000-4025 ==="
+          sed -n '4000,4025p' lib/process/core.c
+          echo "=== run.js lines 1030-1055 ==="
+          sed -n '1030,1055p' lib/browser/run.js
+          echo "=== run.js lines 5210-5235 ==="
+          sed -n '5210,5235p' lib/browser/run.js
+          echo "=== process-worker.js call to run() ==="
+          grep -n -C 8 "await run(" lib/browser/process-worker.js || grep -n -C 8 "run(data\." lib/browser/process-worker.js || tail -n 120 lib/browser/process-worker.js | head -n 55
+          echo "=== pulmu AOT check for kernelbase ==="
+          grep -n "kernelbase" lib/browser/server-worker.js lib/pulmu/*.js 2>/dev/null | head -n 20 || true
