@@ -6,11 +6,8 @@ jobs:
   inspect-muldiv-dispatch:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect memory.c copy_chunk and core.c breakpoint patching
+      - name: Inspect bindNativeDxgkFeaturePC in core.c
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "=== memory.c copy_chunk ==="
-          grep -n -C 15 "copy_chunk(" lib/process/memory.c | head -n 45 || true
-          echo "=== run.js export table scan ==="
-          sed -n '5200,5240p' lib/browser/run.js
+          grep -n -C 15 "bindNativeDxgkFeaturePC\|native_dxgk_feature_pc" lib/process/core.c | head -n 60 || true
