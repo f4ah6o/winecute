@@ -8,6 +8,7 @@ import { packFromPlan } from "./pack/packer.ts";
 import { verifyPackedDir } from "./verify/verifier.ts";
 import { runDiagnosticSuite } from "./bench/bench.ts";
 import type { DiagnosticMode } from "./bench/bench.ts";
+import { runBrowserEvalSuite } from "./browser/chromium-runner.ts";
 import { loadAndValidateCapabilities, validateEnabledCapabilities } from "./win32/bridge.ts";
 import type { Pe32PlusInfo } from "./pe/parser.ts";
 import type { RuntimeInventory } from "./inventory/inventory.ts";
@@ -49,6 +50,7 @@ export async function main(args: string[]): Promise<number> {
         "  winecute pack --plan <plan.json> --runtime <runtimeDir> --out <distDir>",
         "  winecute verify <distDir>",
         "  winecute bench --diagnostic <native-wine-reference|wasm-replay|delivery-simulation> --fixture <name> --pe <pe.exe> --out <diag.json>",
+        "  winecute browser-eval --execute-out <dir> --pe <probe.exe> --helper-dll <probe_helper.dll> --dist-spec <distDir> --out <report.json> [--trials-cold <n>] [--trials-warm <n>]",
       ].join("\n"),
     );
     return 0;
@@ -229,6 +231,34 @@ export async function main(args: string[]): Promise<number> {
       writeOut(getFlag(args, "--out"), serializeCanonicalJson(report));
       const anyFail = report.trials.some((t) => !t.diagnosticOk);
       return anyFail ? 1 : 0;
+    }
+
+    case "browser-eval": {
+      const executeOutDir = getFlag(args, "--execute-out");
+      const probeExePath = getFlag(args, "--pe");
+      const probeHelperDllPath = getFlag(args, "--helper-dll");
+      const specializedDistDir = getFlag(args, "--dist-spec");
+      if (!executeOutDir || !probeExePath || !probeHelperDllPath || !specializedDistDir) {
+        throw new Error(
+          "Missing required flags: --execute-out, --pe, --helper-dll, --dist-spec",
+        );
+      }
+      const trialsCold = Number(getFlag(args, "--trials-cold") ?? "3");
+      const trialsWarm = Number(getFlag(args, "--trials-warm") ?? "3");
+      const chromeBin = getFlag(args, "--chrome-bin");
+      const skipNegativeTests = hasFlag(args, "--skip-negative-tests");
+      const report = await runBrowserEvalSuite({
+        executeOutDir,
+        probeExePath,
+        probeHelperDllPath,
+        specializedDistDir,
+        trialsCold,
+        trialsWarm,
+        chromeBin,
+        skipNegativeTests,
+      });
+      writeOut(getFlag(args, "--out"), serializeCanonicalJson(report));
+      return report.allPassed ? 0 : 1;
     }
 
     default:

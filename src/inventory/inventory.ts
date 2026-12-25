@@ -63,8 +63,11 @@ export function classifyRuntimeAsset(relPath: string): {
   const lower = relPath.toLowerCase();
   const base = lower.split("/").pop() ?? lower;
 
-  if (lower.endsWith(".wasm")) {
-    return { category: "wasm", individuallyStrippable: false };
+  if (lower.endsWith(".wasm") || lower.endsWith(".js") || lower.endsWith(".mjs")) {
+    return {
+      category: lower.endsWith(".wasm") ? "wasm" : "boot_essential",
+      individuallyStrippable: false,
+    };
   }
   if (
     lower.endsWith(".tar") ||
@@ -93,7 +96,7 @@ export function classifyRuntimeAsset(relPath: string): {
   ) {
     return { category: "boot_essential", individuallyStrippable: false };
   }
-  if (lower.endsWith(".dll") || lower.endsWith(".so") || lower.endsWith(".exe")) {
+  if (lower.endsWith(".dll") || lower.endsWith(".drv") || lower.endsWith(".so") || lower.endsWith(".exe")) {
     return { category: "dll", individuallyStrippable: true };
   }
   return { category: "data", individuallyStrippable: true };

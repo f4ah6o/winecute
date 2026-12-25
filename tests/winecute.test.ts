@@ -11,6 +11,7 @@ import { packFromPlan } from "../src/pack/packer.ts";
 import { SpecializedDeliveryAdapter, verifyPackedDir } from "../src/verify/verifier.ts";
 import { runPeTrace, serializeTraceJsonl, parseTraceJsonlWithMeta } from "../src/trace/tracer.ts";
 import { runDiagnosticSuite } from "../src/bench/bench.ts";
+import { startDeliveryServer } from "../src/browser/delivery-server.ts";
 import { main as runCli } from "../src/cli.ts";
 import {
   loadAndValidateCapabilities,
@@ -543,4 +544,76 @@ test("Win32WasmBridge executes real win32.mbt Wasm when provided via env", async
   const r = bridge.callMulDiv("KERNEL32.DLL", 3, 5, 2);
   assert.equal(r.handled, true);
   assert.equal(r.value, 8);
+});
+
+test("delivery-server enforces COOP/COEP, strict HTTP 404 for excluded DLLs, and boot_essential JS retention", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "winecute-http-"));
+  try {
+    const execOut = path.join(tmp, "execute-out");
+    const assetsDir = path.join(execOut, "assets");
+    mkdirSync(assetsDir, { recursive: true });
+    writeFileSync(path.join(execOut, "process-group.js"), "export function runProcessGroup() {}");
+    writeFileSync(path.join(assetsDir, "server-worker.js"), "// worker");
+    writeFileSync(path.join(assetsDir, "process.wasm"), "WASM");
+    writeFileSync(path.join(assetsDir, "kernelbase.dll"), "KERNELBASE");
+    writeFileSync(path.join(assetsDir, "user32.dll"), "USER32_EXCLUDED");
+    writeFileSync(path.join(assetsDir, "winspool.drv"), "WINSPOOL_EXCLUDED");
+
+    const pePath = path.join(tmp, "probe.exe");
+    const helperPath = path.join(tmp, "probe_helper.dll");
+    writeFileSync(pePath, buildSyntheticPe64());
+    writeFileSync(helperPath, "HELPER");
+
+    const inv = buildRuntimeInventory(assetsDir);
+    const workerEntry = inv.files.find((f) => f.relativePath === "server-worker.js");
+    assert.equal(workerEntry?.category, "boot_essential");
+    assert.equal(workerEntry?.individuallyStrippable, false);
+    const drvEntry = inv.files.find((f) => f.relativePath === "winspool.drv");
+    assert.equal(drvEntry?.category, "dll");
+    assert.equal(drvEntry?.individuallyStrippable, true);
+
+    const pe = parsePe32Plus(buildSyntheticPe64());
+    const plan = generatePlanV1(pe, inv, [], {
+      profile: "online",
+      targetPeSha256: "deadbeef",
+      runtimeRevision: "execute-test",
+      excludeUnobservedOptional: true,
+    });
+    const distSpec = path.join(tmp, "dist-spec");
+    packFromPlan(plan, assetsDir, distSpec);
+
+    const server = await startDeliveryServer({
+      mode: "specialized",
+      executeOutDir: execOut,
+      probeExePath: pePath,
+      probeHelperDllPath: helperPath,
+      specializedDistDir: distSpec,
+    });
+
+    try {
+      const okRes = await fetch(`${server.baseUrl}/assets/kernelbase.dll`);
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.headers.get("cross-origin-opener-policy"), "same-origin");
+      assert.equal(okRes.headers.get("cross-origin-embedder-policy"), "require-corp");
+
+      const jsRes = await fetch(`${server.baseUrl}/assets/server-worker.js`);
+      assert.equal(jsRes.status, 200);
+
+      // Excluded DLLs MUST return HTTP 404 with no silent fallback to execute-out
+      const exclRes = await fetch(`${server.baseUrl}/assets/user32.dll`);
+      assert.equal(exclRes.status, 404);
+      assert.equal(exclRes.headers.get("x-winecute-policy"), "excluded-404");
+
+      const drvRes = await fetch(`${server.baseUrl}/assets/winspool.drv`);
+      assert.equal(drvRes.status, 404);
+
+      const summary = server.summarizeTransfer();
+      assert.equal(summary.okCount, 2);
+      assert.equal(summary.notFoundCount, 2);
+    } finally {
+      await server.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
