@@ -6,15 +6,13 @@ jobs:
   inspect-muldiv-dispatch:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect core.c CPU_BREAKPOINT handler and run.js kernelbase/process-worker option passing
+      - name: Inspect core.c event==CPU_BREAKPOINT, process-worker.js, and server-worker.js worker.postMessage
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "=== core.c CPU_BREAKPOINT ==="
-          grep -n -C 25 "CPU_BREAKPOINT" lib/process/core.c | head -n 90
-          echo "=== run.js kernelbase / export table start ==="
-          grep -n -C 8 "nativeNtdll\|knownDllNames" lib/browser/run.js | head -n 45
-          echo "=== server-worker.js spawn process-worker ==="
-          grep -n -C 10 "process-worker.js" lib/browser/server-worker.js | head -n 35
-          echo "=== process-worker.js run() call ==="
-          grep -n -C 12 "run(" lib/browser/process-worker.js | head -n 45
+          echo "=== core.c event==CPU_BREAKPOINT / gates dispatch ==="
+          grep -n -C 25 "event == CPU_BREAKPOINT\|event==CPU_BREAKPOINT\|dispatch_service:" lib/process/core.c | head -n 95
+          echo "=== process-worker.js ==="
+          sed -n '60,160p' lib/browser/process-worker.js
+          echo "=== server-worker.js worker.postMessage ==="
+          grep -n -C 10 "worker\.postMessage" lib/browser/server-worker.js | head -n 45
