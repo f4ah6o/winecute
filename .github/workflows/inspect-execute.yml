@@ -7,13 +7,13 @@ jobs:
   inspect-execute:
     runs-on: ubuntu-24.04
     steps:
-      - name: Inspect write callback and builtin-leaf.h
+      - name: Inspect runExecutable output callback and MulDiv in kernelbase
         run: |
           git clone --depth 1 https://github.com/disjukr/execute.git /tmp/disjukr-execute
           cd /tmp/disjukr-execute
-          echo "=== process-group.js write( calls ==="
-          grep -n -C 5 "write(" lib/browser/process-group.js | head -n 60 || true
-          echo "=== process-group.js options.write / output / console ==="
-          grep -n -C 5 "kind.*output\|kind.*stdout\|kind.*write\|kind.*console" lib/browser/process-group.js lib/browser/server-worker.js lib/browser/process-worker.js | head -n 60 || true
-          echo "=== builtin-leaf.h ==="
-          head -n 80 lib/process/builtin-leaf.h || true
+          echo "=== run.js runExecutable signature & output ==="
+          grep -n -C 12 "export async function runExecutable" lib/browser/run.js | head -n 40 || true
+          echo "=== run.js write( / output( ==="
+          grep -n -C 5 "output(" lib/browser/run.js | head -n 60 || true
+          echo "=== run.js StdHandle / stdout ==="
+          grep -n -C 5 "STD_OUTPUT\|stdout\|WriteConsole\|0xfffffff5" lib/browser/run.js lib/process/core.c | head -n 60 || true
