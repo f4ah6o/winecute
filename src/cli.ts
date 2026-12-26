@@ -9,6 +9,7 @@ import { verifyPackedDir } from "./verify/verifier.ts";
 import { runDiagnosticSuite } from "./bench/bench.ts";
 import type { DiagnosticMode } from "./bench/bench.ts";
 import { runBrowserEvalSuite } from "./browser/chromium-runner.ts";
+import { reaggregateEvalReport } from "./browser/eval-stats.ts";
 import { loadAndValidateCapabilities, validateEnabledCapabilities } from "./win32/bridge.ts";
 import type { Pe32PlusInfo } from "./pe/parser.ts";
 import type { RuntimeInventory } from "./inventory/inventory.ts";
@@ -51,6 +52,7 @@ export async function main(args: string[]): Promise<number> {
         "  winecute verify <distDir>",
         "  winecute bench --diagnostic <native-wine-reference|wasm-replay|delivery-simulation> --fixture <name> --pe <pe.exe> --out <diag.json>",
         "  winecute browser-eval --execute-out <dir> --pe <probe.exe> --helper-dll <probe_helper.dll> --dist-spec <distDir> --out <report.json> [--branch-b-dll <dll>] [--fault-pe <probe_fault.exe>] [--win32-wasm <wasm>] [--win32-capabilities <json>] [--trials-cold <n>] [--trials-warm <n>]",
+        "  winecute reaggregate <report.json> [--out <reaggregated.json>] [--min-pairs <n>]",
       ].join("\n"),
     );
     return 0;
@@ -280,6 +282,19 @@ export async function main(args: string[]): Promise<number> {
       // Always persist report JSON before returning non-zero on failure
       writeOut(getFlag(args, "--out"), serializeCanonicalJson(report));
       return report.allPassed ? 0 : 1;
+    }
+
+    case "reaggregate": {
+      const reportPath = args[1];
+      if (!reportPath) {
+        throw new Error("Missing report path: winecute reaggregate <report.json> [--out <out.json>] [--min-pairs <n>]");
+      }
+      const raw = JSON.parse(readFileSync(reportPath, "utf8")) as unknown;
+      const minPairsRaw = getFlag(args, "--min-pairs");
+      const minRequiredPairs = minPairsRaw ? Number(minPairsRaw) : undefined;
+      const reagg = reaggregateEvalReport(raw, { minRequiredPairs });
+      writeOut(getFlag(args, "--out"), serializeCanonicalJson(reagg));
+      return reagg.allTransferInvariantsOk ? 0 : 1;
     }
 
     default:

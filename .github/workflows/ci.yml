@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   typecheck-test-and-e2e:
@@ -105,6 +106,52 @@ jobs:
           ./bin/winecute bench --diagnostic native-wine-reference --fixture probe --pe fixtures/probe/probe.exe --trials 2 --out /tmp/diag_wine.json
           ./bin/winecute bench --diagnostic wasm-replay --fixture probe --pe fixtures/probe/probe.exe --win32-wasm "$WIN32_WASM_PATH" --win32-capabilities "$WIN32_CAPABILITIES_PATH" --win32-commit "$WIN32_MBT_COMMIT" --trials 2 --out /tmp/diag_wasm.json
           ./bin/winecute bench --diagnostic delivery-simulation --fixture probe --pe fixtures/probe/probe.exe --runtime-full /tmp/dist_full --runtime-spec /tmp/dist_spec --trials 2 --out /tmp/diag_delivery.json
+
+      - name: Re-aggregate Round 4 Run #78 and Run #79 raw artifacts via CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/reagg
+          for ART in "run78:17896066078" "run79:17900720745"; do
+            NAME="${ART%%:*}"
+            ID="${ART##*:}"
+            echo "=== Downloading Artifact $ID ($NAME) ==="
+            if gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${ID}/zip" > "/tmp/reagg/${NAME}.zip"; then
+              unzip -o "/tmp/reagg/${NAME}.zip" browser_eval_report.json -d "/tmp/reagg/${NAME}"
+              ./bin/winecute reaggregate "/tmp/reagg/${NAME}/browser_eval_report.json" --min-pairs 5 --out "/tmp/reagg/${NAME}_reaggregated.json"
+              echo "=== REAGGREGATED ${NAME} (Artifact ${ID}) ==="
+              node -e '
+                const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+                console.log("sourceSchemaVersion:", r.sourceSchemaVersion, "totalTrials:", r.totalTrials, "eligible:", r.eligibleTrialCount, "excluded:", r.excludedTrialCount, "invariantsOk:", r.allTransferInvariantsOk);
+                console.log(JSON.stringify(r.pairedEffectDecomposition.map(e => ({
+                  pair: `${e.fromCondition} -> ${e.toCondition}`,
+                  cache: e.cacheState,
+                  verdict: e.comparisonVerdict,
+                  validPairs: e.validPairCount,
+                  totalBytesDelta: e.pairedTotalCompletedBytes.medianDelta,
+                  totalBytesIqr: e.pairedTotalCompletedBytes.iqrDelta,
+                  otherExclPulmuDelta: e.pairedOtherAssetsExclPulmuBytes.medianDelta,
+                  otherExclPulmuIqr: e.pairedOtherAssetsExclPulmuBytes.iqrDelta,
+                  asyncPulmuDelta: e.pairedAsyncPulmuBytes.medianDelta,
+                  controlDelta: e.pairedControlBytes.medianDelta,
+                  guestMsDelta: e.pairedGuestDurationMs.medianDelta,
+                  guestMsIqr: e.pairedGuestDurationMs.iqrDelta,
+                  wallMsDelta: e.pairedWallClockMs.medianDelta,
+                  urlByteDiffs: e.urlByteDiffs,
+                })), null, 2));
+              ' "/tmp/reagg/${NAME}_reaggregated.json"
+            else
+              echo "WARN: Could not download artifact ${ID}"
+            fi
+          done
+
+      - name: Upload Round 4 re-aggregated summaries
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: round4-reaggregated-summaries
+          path: /tmp/reagg/*_reaggregated.json
+          if-no-files-found: warn
 
   chromium-execute-delivery-ab:
     runs-on: ubuntu-24.04
@@ -288,12 +335,24 @@ jobs:
           set -e
           if [ -f /tmp/browser_eval_report.json ]; then
             node -e '
-              const r = JSON.parse(require("fs").readFileSync("/tmp/browser_eval_report.json", "utf8"));
+              const fs = require("fs");
+              const r = JSON.parse(fs.readFileSync("/tmp/browser_eval_report.json", "utf8"));
+              const compact = {
+                ...r,
+                trials: r.trials.map(t => ({
+                  ...t,
+                  serverTransfer: { ...t.serverTransfer, records: undefined },
+                  browserTransfer: { ...t.browserTransfer, records: undefined },
+                })),
+              };
+              fs.writeFileSync("/tmp/browser_eval_summary.json", JSON.stringify(compact, null, 2));
               console.log("=== REFERENCE ORACLES ===");
               console.log(JSON.stringify(r.referenceOracles, null, 2));
               console.log("=== CHROMIUM EXECUTE INTEGRATED SUMMARY ===");
               console.log(JSON.stringify(r.summary, null, 2));
-              console.log("=== EFFECT DECOMPOSITION ===");
+              console.log("=== EXCLUDED TRIALS ===");
+              console.log(JSON.stringify(r.excludedTrials, null, 2));
+              console.log("=== PAIRED EFFECT DECOMPOSITION ===");
               console.log(JSON.stringify(r.effectDecomposition, null, 2));
               console.log("=== DIAGNOSTICS (N-SWEEP & STAGE BREAKDOWN) ===");
               console.log(JSON.stringify(r.diagnostics, null, 2));
@@ -305,7 +364,7 @@ jobs:
               console.log(JSON.stringify(r.negativeTests, null, 2));
               console.log("=== SCHEDULE REASONS ===");
               console.log(JSON.stringify(r.scheduleReasons, null, 2));
-              console.log("KIND:", r.kind, "TRIALS:", r.trials.length, "ALL_PASSED:", r.allPassed, "INTEGRATED_ELIGIBLE:", r.integratedPassEligible);
+              console.log("SCHEMA:", r.schemaVersion, "KIND:", r.kind, "TRIALS:", r.trials.length, "FUNCTIONAL:", r.functionalPassed, "PERF_ELIGIBLE:", r.performanceEligible, "DIAG_STATUS:", r.diagnosticsStatus, "ALL_PASSED:", r.allPassed, "INTEGRATED_ELIGIBLE:", r.integratedPassEligible);
             '
           fi
           exit "$STATUS"
@@ -317,6 +376,7 @@ jobs:
           name: chromium-execute-integrated-abcd-artifacts
           path: |
             /tmp/browser_eval_report.json
+            /tmp/browser_eval_summary.json
             /tmp/exec_plan_spec.json
             /tmp/dist_execute_spec/manifest.v1.json
           if-no-files-found: warn
