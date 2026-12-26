@@ -103,7 +103,7 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
    // ws2_32 uses one pointer-width-independent request on both architectures.
    // The desktop receives only copied bytes and an isolated reply buffer.
    function guestNetwork(action, ptr) {
-@@ -4246,7 +4266,24 @@
+@@ -4246,7 +4266,25 @@
        copyGuestBytes(va,pixels);
        options.surface.present(hwnd >>> 0,pixels,overlay);
      },
