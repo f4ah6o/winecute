@@ -74,7 +74,7 @@ diff --git a/lib/process/core.c b/lib/process/core.c
 diff --git a/lib/browser/run.js b/lib/browser/run.js
 --- a/lib/browser/run.js
 +++ b/lib/browser/run.js
-@@ -12,6 +12,26 @@ function isMappingLockedRPC(op) {
+@@ -12,6 +12,28 @@ function isMappingLockedRPC(op) {
  function runExecutable(module, file, write, options = {}) {
    const PAGE = 4096;
    let messageReply, networkReply;
@@ -103,7 +103,7 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
    // ws2_32 uses one pointer-width-independent request on both architectures.
    // The desktop receives only copied bytes and an isolated reply buffer.
    function guestNetwork(action, ptr) {
-@@ -4246,7 +4266,25 @@
+@@ -4246,7 +4268,25 @@
        copyGuestBytes(va,pixels);
        options.surface.present(hwnd >>> 0,pixels,overlay);
      },
@@ -129,21 +129,21 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
      loadLocaleNls() {
        if (!localeDataPath) return 0n;
        const file = readLibrary(localeDataPath);
-@@ -5038,5 +5075,6 @@
+@@ -5038,5 +5078,6 @@
      } finally { imageFile=null; }
      check(va, 'Invalid or unsupported image sections');
 +    if (!dll && !win32MbtMainEnd) { win32MbtMainStart = va; win32MbtMainEnd = va + BigInt(size); }
      function span(r, len) { check(r > 0 && r+len <= size, 'Invalid image RVA'); return r; }
      const read = (r,width) => core.gather(va,BigInt(span(r,width)),width);
      const u32 = r => Number(read(r,4)), u16 = r => Number(read(r,2));
-@@ -5088,5 +5126,6 @@
+@@ -5088,5 +5129,6 @@
        const ft=funcs ? span(u32(exp+28),funcs*4) : 0;
        const nativeNtdll = dll && path.split(/[\\/]/).at(-1).toLowerCase()==='ntdll.dll';
 +      const win32MbtKernelbase = dll && !!win32MbtMulDivFn && path.split(/[\\/]/).at(-1).toLowerCase()==='kernelbase.dll';
        // Only Wine's exact AMD64 stub ABI carries its private HWND selectors.
        // In particular, a native Windows win32u.dll is not a Wine service source.
        const win32u = dll && path.split(/[\\/]/).at(-1).toLowerCase()==='win32u.dll';
-@@ -5217,7 +5256,14 @@
+@@ -5217,7 +5259,14 @@
                if (label==='RtlInitNlsTables') nativeNlsInit=va+BigInt(target);
                if (label==='RtlResetRtlTranslations') nativeNlsReset=va+BigInt(target);
              }
@@ -158,7 +158,7 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
          }
        }
        // Native ntdll can call its own NT entry directly, without a PE import.
-@@ -5956,6 +6002,10 @@
+@@ -5956,6 +6005,10 @@
      options.execution?.releaseCpuLease?.();
      options.jit?.pulmu?.report(core,true);
      pulmuProcessor?.report?.(true);
