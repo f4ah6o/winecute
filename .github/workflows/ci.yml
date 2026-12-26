@@ -111,7 +111,7 @@ jobs:
     timeout-minutes: 45
     env:
       EXECUTE_PINNED_SHA: ec784aa5e7c993f341788901a544722d76882db2
-      EXECUTE_PATCH_TAG: win32-mbt-muldiv-v2
+      EXECUTE_PATCH_TAG: win32-mbt-muldiv-v3
     steps:
       - uses: actions/checkout@v4
 
@@ -263,7 +263,7 @@ jobs:
           ./bin/winecute pack --plan /tmp/exec_plan_spec.json --runtime /tmp/execute-out/assets --out /tmp/dist_execute_spec
           ./bin/winecute verify /tmp/dist_execute_spec
 
-      - name: Run Chromium Execute integrated 40-trial A/B/C/D + 10 negative tests
+      - name: Run Chromium Execute integrated 70-trial A0-F + 14 negative tests + N-sweep diagnostics
         run: |
           set +e
           ./bin/winecute browser-eval \
@@ -282,6 +282,7 @@ jobs:
             --wine-bin "$WINE_BIN" \
             --trials-cold 5 \
             --trials-warm 5 \
+            --run-diagnostics \
             --out /tmp/browser_eval_report.json
           STATUS=$?
           set -e
@@ -294,11 +295,13 @@ jobs:
               console.log(JSON.stringify(r.summary, null, 2));
               console.log("=== EFFECT DECOMPOSITION ===");
               console.log(JSON.stringify(r.effectDecomposition, null, 2));
+              console.log("=== DIAGNOSTICS (N-SWEEP & STAGE BREAKDOWN) ===");
+              console.log(JSON.stringify(r.diagnostics, null, 2));
               console.log("=== WARMUPS ===");
               console.log(JSON.stringify(r.warmups, null, 2));
               console.log("=== ARTIFACT IDENTIFIERS ===");
               console.log(JSON.stringify(r.artifactIdentifiers, null, 2));
-              console.log("=== ALL 13 NEGATIVE TESTS ===");
+              console.log("=== ALL 14 NEGATIVE TESTS ===");
               console.log(JSON.stringify(r.negativeTests, null, 2));
               console.log("=== SCHEDULE REASONS ===");
               console.log(JSON.stringify(r.scheduleReasons, null, 2));

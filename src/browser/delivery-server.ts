@@ -131,6 +131,11 @@ export interface DeliveryServerOptions {
   win32CapabilitiesPath?: string;
   enableWin32MbtMulDiv?: boolean;
   /**
+   * Experimental opt-in Wasm-to-Wasm direct call fast-path (default OFF).
+   * Only active when both enableWin32MbtMulDiv and enableWin32MbtMulDivDirect are true.
+   */
+  enableWin32MbtMulDivDirect?: boolean;
+  /**
    * Test-only artificial response delay (ms) keyed by exact URL path (e.g. "/assets/kernelbase.dll").
    * Used only in automated unit tests for delayed-response, abort, and trial-boundary isolation.
    */
@@ -472,6 +477,7 @@ function buildBrowserHtml(): string {
       };
       if (cfg.enableWin32MbtMulDiv && win32MbtModule) {
         runOptions.win32MbtMulDiv = true;
+        runOptions.win32MbtMulDivDirect = Boolean(cfg.enableWin32MbtMulDivDirect);
         runOptions.win32MbtModule = win32MbtModule;
         runOptions.onWin32MbtStats = (stats) => {
           win32MbtStats = {
@@ -882,6 +888,9 @@ export async function startDeliveryServer(
           hasBranchBDll: Boolean(probeBranchBBytes),
           probeBranchBSha256,
           enableWin32MbtMulDiv: Boolean(options.enableWin32MbtMulDiv),
+          enableWin32MbtMulDivDirect: Boolean(
+            options.enableWin32MbtMulDiv && options.enableWin32MbtMulDivDirect,
+          ),
           win32WasmSha256,
         }),
         "utf8",

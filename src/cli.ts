@@ -256,6 +256,7 @@ export async function main(args: string[]): Promise<number> {
       const chromeBin = getFlag(args, "--chrome-bin");
       const wineBin = getFlag(args, "--wine-bin");
       const skipNegativeTests = hasFlag(args, "--skip-negative-tests");
+      const runDiagnostics = hasFlag(args, "--run-diagnostics");
       const report = await runBrowserEvalSuite({
         executeOutDir,
         unmodifiedExecuteOutDir,
@@ -274,6 +275,7 @@ export async function main(args: string[]): Promise<number> {
         chromeBin,
         wineBin,
         skipNegativeTests,
+        runDiagnostics,
       });
       // Always persist report JSON before returning non-zero on failure
       writeOut(getFlag(args, "--out"), serializeCanonicalJson(report));
