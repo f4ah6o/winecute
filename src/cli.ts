@@ -239,10 +239,12 @@ export async function main(args: string[]): Promise<number> {
       const probeHelperDllPath = getFlag(args, "--helper-dll");
       const probeBranchBDllPath = getFlag(args, "--branch-b-dll");
       const faultProbeExePath = getFlag(args, "--fault-pe");
+      const postCommitFaultProbeExePath = getFlag(args, "--postcommit-fault-pe");
       const specializedDistDir = getFlag(args, "--dist-spec");
       const planPath = getFlag(args, "--plan");
       const win32WasmPath = getFlag(args, "--win32-wasm");
       const win32CapabilitiesPath = getFlag(args, "--win32-capabilities");
+      const win32BuildRecordPath = getFlag(args, "--win32-build-record");
       if (!executeOutDir || !probeExePath || !probeHelperDllPath || !specializedDistDir) {
         throw new Error(
           "Missing required flags: --execute-out, --pe, --helper-dll, --dist-spec",
@@ -259,10 +261,12 @@ export async function main(args: string[]): Promise<number> {
         probeHelperDllPath,
         probeBranchBDllPath,
         faultProbeExePath,
+        postCommitFaultProbeExePath,
         specializedDistDir,
         planPath,
         win32WasmPath,
         win32CapabilitiesPath,
+        win32BuildRecordPath,
         trialsCold,
         trialsWarm,
         chromeBin,
