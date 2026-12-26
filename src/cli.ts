@@ -9,6 +9,7 @@ import { verifyPackedDir } from "./verify/verifier.ts";
 import { runDiagnosticSuite } from "./bench/bench.ts";
 import type { DiagnosticMode } from "./bench/bench.ts";
 import { runBrowserEvalSuite } from "./browser/chromium-runner.ts";
+import { runGeomEvalSuite } from "./browser/geom-eval.ts";
 import { reaggregateEvalReport } from "./browser/eval-stats.ts";
 import { loadAndValidateCapabilities, validateEnabledCapabilities } from "./win32/bridge.ts";
 import type { Pe32PlusInfo } from "./pe/parser.ts";
@@ -52,6 +53,7 @@ export async function main(args: string[]): Promise<number> {
         "  winecute verify <distDir>",
         "  winecute bench --diagnostic <native-wine-reference|wasm-replay|delivery-simulation> --fixture <name> --pe <pe.exe> --out <diag.json>",
         "  winecute browser-eval --execute-out <dir> --pe <probe.exe> --helper-dll <probe_helper.dll> --dist-spec <distDir> --out <report.json> [--branch-b-dll <dll>] [--fault-pe <probe_fault.exe>] [--win32-wasm <wasm>] [--win32-capabilities <json>] [--trials-cold <n>] [--trials-warm <n>]",
+        "  winecute geom-eval --execute-out <dir> --pe <geom.exe> --dist-spec <distDir> --win32-wasm <wasm> --win32-capabilities <json> --out <report.json> [--win32-build-record <json>] [--trials-cold <n>] [--trials-warm <n>]",
         "  winecute reaggregate <report.json> [--out <reaggregated.json>] [--min-pairs <n>]",
       ].join("\n"),
     );
@@ -280,6 +282,38 @@ export async function main(args: string[]): Promise<number> {
         runDiagnostics,
       });
       // Always persist report JSON before returning non-zero on failure
+      writeOut(getFlag(args, "--out"), serializeCanonicalJson(report));
+      return report.allPassed ? 0 : 1;
+    }
+
+    case "geom-eval": {
+      const executeOutDir = getFlag(args, "--execute-out");
+      const geomExePath = getFlag(args, "--pe");
+      const specializedDistDir = getFlag(args, "--dist-spec");
+      const win32WasmPath = getFlag(args, "--win32-wasm");
+      const win32CapabilitiesPath = getFlag(args, "--win32-capabilities");
+      const win32BuildRecordPath = getFlag(args, "--win32-build-record");
+      if (!executeOutDir || !geomExePath || !specializedDistDir || !win32WasmPath || !win32CapabilitiesPath) {
+        throw new Error(
+          "Missing required flags: --execute-out, --pe, --dist-spec, --win32-wasm, --win32-capabilities",
+        );
+      }
+      const trialsCold = getFlag(args, "--trials-cold") ? Number(getFlag(args, "--trials-cold")) : undefined;
+      const trialsWarm = getFlag(args, "--trials-warm") ? Number(getFlag(args, "--trials-warm")) : undefined;
+      const chromeBin = getFlag(args, "--chrome-bin");
+      const wineBin = getFlag(args, "--wine-bin");
+      const report = await runGeomEvalSuite({
+        executeOutDir,
+        geomExePath,
+        specializedDistDir,
+        win32WasmPath,
+        win32CapabilitiesPath,
+        win32BuildRecordPath,
+        trialsCold,
+        trialsWarm,
+        chromeBin,
+        wineBin,
+      });
       writeOut(getFlag(args, "--out"), serializeCanonicalJson(report));
       return report.allPassed ? 0 : 1;
     }
