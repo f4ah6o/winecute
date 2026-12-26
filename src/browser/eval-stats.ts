@@ -967,6 +967,11 @@ export interface ReaggregatedEvalReport {
   sourceSchemaVersion: number | null;
   sourceTimestamp: string | null;
   legacyObservationCompatibility: "CURRENT" | "LEGACY_UNOBSERVED_NONTRAP";
+  sweepPairingCompatibility:
+    | "CURRENT_PAIRED_V6"
+    | "LEGACY_MEDIAN_DIFF_ESTIMATE"
+    | "MISSING_SWEEP_TRIALS_V6"
+    | "NOT_PRESENT";
   totalTrials: number;
   eligibleTrialCount: number;
   excludedTrialCount: number;
@@ -977,6 +982,480 @@ export interface ReaggregatedEvalReport {
   summary: Record<string, ConditionSummaryStatsV4>;
   excludedTrials: ExcludedTrialRecord[];
   pairedEffectDecomposition: PairedEffectComparisonEntry[];
+  diagnosticsSweepReaggregation: ReaggregatedSweepDiagnostics | null;
+}
+
+export interface BalancedSweepSlot {
+  executionOrder: number;
+  roundIndex: number;
+  condition: string;
+  iterations: number;
+}
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Generates a deterministic, order-balanced schedule across BOTH N (iterations)
+ * and conditions so neither N nor condition is monotonically ascending over time.
+ * Uses seeded cyclic rotations combined with alternating reversed order per round
+ * rather than purely ascending N loops (which confound N with JIT/thermal drift).
+ */
+export function buildBalancedSweepSchedule(params: {
+  conditions: ReadonlyArray<string>;
+  iterations: ReadonlyArray<number>;
+  rounds: number;
+  rngSeed: number;
+}): BalancedSweepSlot[] {
+  const { conditions, iterations, rounds, rngSeed } = params;
+  if (conditions.length === 0 || iterations.length === 0 || rounds <= 0) {
+    return [];
+  }
+  const rng = mulberry32(rngSeed);
+  const baseNOffset = Math.floor(rng() * iterations.length);
+  const baseCondOffset = Math.floor(rng() * conditions.length);
+  const slots: BalancedSweepSlot[] = [];
+  let executionOrder = 0;
+
+  for (let r = 1; r <= rounds; r++) {
+    const nShift = (baseNOffset + (r - 1)) % iterations.length;
+    const rotatedN: number[] = [];
+    for (let i = 0; i < iterations.length; i++) {
+      rotatedN.push(iterations[(nShift + i) % iterations.length]!);
+    }
+    if (r % 2 === 0) {
+      rotatedN.reverse();
+    }
+
+    for (let nIdx = 0; nIdx < rotatedN.length; nIdx++) {
+      const n = rotatedN[nIdx]!;
+      const cShift = (baseCondOffset + (r - 1) + nIdx) % conditions.length;
+      const rotatedConds: string[] = [];
+      for (let j = 0; j < conditions.length; j++) {
+        rotatedConds.push(conditions[(cShift + j) % conditions.length]!);
+      }
+      if ((r + nIdx) % 2 === 1) {
+        rotatedConds.reverse();
+      }
+
+      for (const cond of rotatedConds) {
+        executionOrder++;
+        slots.push({
+          executionOrder,
+          roundIndex: r,
+          condition: cond,
+          iterations: n,
+        });
+      }
+    }
+  }
+
+  return slots;
+}
+
+export interface SweepTrialRecord {
+  trialId: string;
+  executionOrder: number;
+  roundIndex: number;
+  condition: string;
+  executeVariant: string;
+  fixtureId: string;
+  inputKey: string;
+  seed: number;
+  iterations: number;
+  branch: string;
+  cacheState: "cold" | "warm";
+  profileDirId: string;
+  pulmuConfig: string;
+  ok: boolean;
+  perfVerdict: "VALID" | "INVALID";
+  judgmentReasons: string[];
+  perfInvalidReasons: string[];
+  deliveryPrepMs: number | null;
+  firstResponseMs: number | null;
+  guestDurationMs: number | null;
+  totalWallClockMs: number;
+  fixtureMulDivCalls: number | null;
+  expectedMulDivCalls: number;
+  expectedGuestMulDivCalls: number;
+}
+
+export interface PairedSweepPointStats {
+  condition: string;
+  executeVariant: string;
+  iterations: number;
+  expectedMulDivCalls: number;
+  expectedGuestMulDivCalls: number;
+  trials: number;
+  passCount: number;
+  validPerfCount: number;
+  medianDeliveryPrepMs: number | null;
+  medianFirstResponseMs: number | null;
+  medianGuestDurationMs: number | null;
+  iqrGuestDurationMs: number | null;
+  medianTotalWallClockMs: number | null;
+  iqrTotalWallClockMs: number | null;
+  /** Paired per-round (N - N=0) loop increment stats; negative deltas are NEVER clamped to 0. */
+  validPairCount: number;
+  rejectedPairCount: number;
+  rejectedReasons: string[];
+  medianPairedGuestLoopDeltaMs: number | null;
+  iqrPairedGuestLoopDeltaMs: number | null;
+  medianPairedWallLoopDeltaMs: number | null;
+  iqrPairedWallLoopDeltaMs: number | null;
+  positiveGuestDeltaCount: number;
+  negativeGuestDeltaCount: number;
+  zeroGuestDeltaCount: number;
+  /** Secondary metric: paired loop increment divided by N (ns/iteration); NOT single-API latency. */
+  medianPairedNsPerIteration: number | null;
+  iqrPairedNsPerIteration: number | null;
+  /** Compatibility aliases populated strictly from paired medians (null when invalid; never clamped). */
+  guestLoopOverZeroMs: number | null;
+  nsPerCall: number | null;
+  subTrialIds: string[];
+  subTrialFailures: string[];
+}
+
+export interface SameNConditionComparison {
+  fromCondition: string;
+  toCondition: string;
+  iterations: number;
+  validPairCount: number;
+  rejectedPairCount: number;
+  rejectedReasons: string[];
+  verdict: "VALID" | "INVALID";
+  invalidReasons: string[];
+  medianGuestDeltaMs: number | null;
+  iqrGuestDeltaMs: number | null;
+  guestImprovedCount: number;
+  guestWorsenedCount: number;
+  guestEqualCount: number;
+  medianWallDeltaMs: number | null;
+  iqrWallDeltaMs: number | null;
+  wallImprovedCount: number;
+  wallWorsenedCount: number;
+  wallEqualCount: number;
+  note: string;
+}
+
+export const STANDARD_SWEEP_CONDITION_PAIRS: ReadonlyArray<{
+  fromCondition: string;
+  toCondition: string;
+  note: string;
+}> = [
+  {
+    fromCondition: "A_upstream_execute_standard",
+    toCondition: "C_upstream_execute_plus_win32_mbt",
+    note: "Same-N paired delta: INT3 JS trampoline (C) vs Wine baseline (A)",
+  },
+  {
+    fromCondition: "A_upstream_execute_standard",
+    toCondition: "E_upstream_execute_plus_win32_mbt_direct",
+    note: "Same-N paired delta: INT3 direct Wasm (E) vs Wine baseline (A)",
+  },
+  {
+    fromCondition: "A_upstream_execute_standard",
+    toCondition: "G_upstream_execute_plus_win32_mbt_nontrap",
+    note: "Same-N paired delta: kwemu-entry Wasm (G) vs Wine baseline (A)",
+  },
+  {
+    fromCondition: "C_upstream_execute_plus_win32_mbt",
+    toCondition: "G_upstream_execute_plus_win32_mbt_nontrap",
+    note: "Same-N paired delta: kwemu-entry Wasm (G) vs INT3 JS trampoline (C)",
+  },
+  {
+    fromCondition: "E_upstream_execute_plus_win32_mbt_direct",
+    toCondition: "G_upstream_execute_plus_win32_mbt_nontrap",
+    note: "Same-N paired delta: kwemu-entry Wasm (G) vs INT3 direct Wasm (E)",
+  },
+];
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+/**
+ * Pairs each (condition, roundIndex, N) trial against the exact same-round, same-condition N=0 trial.
+ * Rejects missing, duplicate, non-finite, failed, or metadata-mismatched pairs.
+ * Never clamps negative deltas to 0.
+ */
+export function computePairedSweepStats(
+  sweepTrials: ReadonlyArray<SweepTrialRecord>,
+  conditions: ReadonlyArray<string>,
+  iterationsList: ReadonlyArray<number>,
+): PairedSweepPointStats[] {
+  const results: PairedSweepPointStats[] = [];
+
+  for (const cond of conditions) {
+    const condTrials = sweepTrials.filter((t) => t.condition === cond);
+    const byNAndRound = new Map<string, SweepTrialRecord[]>();
+    const allRounds = new Set<number>();
+
+    for (const t of condTrials) {
+      const key = `${t.iterations}:${t.roundIndex}`;
+      const list = byNAndRound.get(key) ?? [];
+      list.push(t);
+      byNAndRound.set(key, list);
+      allRounds.add(t.roundIndex);
+    }
+    const sortedRounds = Array.from(allRounds).sort((a, b) => a - b);
+
+    for (const n of iterationsList) {
+      const subTrials = condTrials
+        .filter((t) => t.iterations === n)
+        .sort((a, b) => a.roundIndex - b.roundIndex || a.executionOrder - b.executionOrder);
+      const passed = subTrials.filter((t) => t.ok);
+      const validPerf = subTrials.filter((t) => t.ok && t.perfVerdict === "VALID");
+      const subTrialFailures = subTrials
+        .filter((t) => !t.ok || t.perfVerdict !== "VALID")
+        .map((t) => `${t.trialId}:${[...t.judgmentReasons, ...t.perfInvalidReasons].join(",")}`);
+
+      const guestDeltas: number[] = [];
+      const wallDeltas: number[] = [];
+      const nsPerIterDeltas: number[] = [];
+      const rejectedReasons: string[] = [];
+
+      for (const r of sortedRounds) {
+        const baseList = byNAndRound.get(`0:${r}`) ?? [];
+        const curList = byNAndRound.get(`${n}:${r}`) ?? [];
+        if (baseList.length === 0 || curList.length === 0) {
+          rejectedReasons.push(
+            baseList.length === 0
+              ? `MISSING_N0_ROUND:${cond}:round=${r}`
+              : `MISSING_N_ROUND:${cond}:N=${n}:round=${r}`,
+          );
+          continue;
+        }
+        if (baseList.length > 1 || curList.length > 1) {
+          rejectedReasons.push(
+            `DUPLICATE_SWEEP_ROUND:${cond}:N=${n}:round=${r}:base=${baseList.length}:cur=${curList.length}`,
+          );
+          continue;
+        }
+        const b = baseList[0]!;
+        const c = curList[0]!;
+        if (b.fixtureId !== c.fixtureId) {
+          rejectedReasons.push(`FIXTURE_MISMATCH:${cond}:N=${n}:round=${r}:${b.fixtureId}!=${c.fixtureId}`);
+          continue;
+        }
+        if (b.seed !== c.seed || b.branch !== c.branch) {
+          rejectedReasons.push(`INPUT_MISMATCH:${cond}:N=${n}:round=${r}:${b.inputKey}!=${c.inputKey}`);
+          continue;
+        }
+        if (b.cacheState !== c.cacheState || b.profileDirId !== c.profileDirId || b.pulmuConfig !== c.pulmuConfig) {
+          rejectedReasons.push(`ENV_MISMATCH:${cond}:N=${n}:round=${r}`);
+          continue;
+        }
+        if (!b.ok || b.perfVerdict !== "VALID" || !c.ok || c.perfVerdict !== "VALID") {
+          rejectedReasons.push(`INVALID_TRIAL_IN_PAIR:${cond}:N=${n}:round=${r}`);
+          continue;
+        }
+        if (
+          !isFiniteNum(b.guestDurationMs) ||
+          !isFiniteNum(c.guestDurationMs) ||
+          !isFiniteNum(b.totalWallClockMs) ||
+          !isFiniteNum(c.totalWallClockMs)
+        ) {
+          rejectedReasons.push(`NON_FINITE_METRIC:${cond}:N=${n}:round=${r}`);
+          continue;
+        }
+
+        const gDelta = c.guestDurationMs - b.guestDurationMs;
+        const wDelta = c.totalWallClockMs - b.totalWallClockMs;
+        guestDeltas.push(gDelta);
+        wallDeltas.push(wDelta);
+        if (n > 0) {
+          nsPerIterDeltas.push((gDelta * 1_000_000) / n);
+        }
+      }
+
+      const medGuestDelta = medianNullable(guestDeltas);
+      const medNsPerIter = n > 0 ? medianNullable(nsPerIterDeltas) : null;
+      const sample = subTrials[0];
+
+      results.push({
+        condition: cond,
+        executeVariant: sample?.executeVariant ?? "unknown",
+        iterations: n,
+        expectedMulDivCalls: sample?.expectedMulDivCalls ?? 0,
+        expectedGuestMulDivCalls: sample?.expectedGuestMulDivCalls ?? n + 10,
+        trials: subTrials.length,
+        passCount: passed.length,
+        validPerfCount: validPerf.length,
+        medianDeliveryPrepMs: medianNullable(validPerf.map((t) => t.deliveryPrepMs)),
+        medianFirstResponseMs: medianNullable(validPerf.map((t) => t.firstResponseMs)),
+        medianGuestDurationMs: medianNullable(validPerf.map((t) => t.guestDurationMs)),
+        iqrGuestDurationMs: iqrNullable(validPerf.map((t) => t.guestDurationMs)),
+        medianTotalWallClockMs: medianNullable(validPerf.map((t) => t.totalWallClockMs)),
+        iqrTotalWallClockMs: iqrNullable(validPerf.map((t) => t.totalWallClockMs)),
+        validPairCount: guestDeltas.length,
+        rejectedPairCount: rejectedReasons.length,
+        rejectedReasons,
+        medianPairedGuestLoopDeltaMs: medGuestDelta,
+        iqrPairedGuestLoopDeltaMs: iqrNullable(guestDeltas),
+        medianPairedWallLoopDeltaMs: medianNullable(wallDeltas),
+        iqrPairedWallLoopDeltaMs: iqrNullable(wallDeltas),
+        positiveGuestDeltaCount: guestDeltas.filter((d) => d > 0).length,
+        negativeGuestDeltaCount: guestDeltas.filter((d) => d < 0).length,
+        zeroGuestDeltaCount: guestDeltas.filter((d) => d === 0).length,
+        medianPairedNsPerIteration: medNsPerIter,
+        iqrPairedNsPerIteration: n > 0 ? iqrNullable(nsPerIterDeltas) : null,
+        guestLoopOverZeroMs: medGuestDelta,
+        nsPerCall: medNsPerIter,
+        subTrialIds: subTrials.map((t) => t.trialId),
+        subTrialFailures,
+      });
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Primary N-sweep evaluation: same-N paired comparison of guestDurationMs and totalWallClockMs
+ * across conditions matched by exact roundIndex, fixtureId, inputKey, cacheState, and pulmuConfig.
+ */
+export function computeSameNConditionComparisons(
+  sweepTrials: ReadonlyArray<SweepTrialRecord>,
+  iterationsList: ReadonlyArray<number>,
+  pairs: ReadonlyArray<{ fromCondition: string; toCondition: string; note: string }> = STANDARD_SWEEP_CONDITION_PAIRS,
+  minRequiredPairs = 5,
+): SameNConditionComparison[] {
+  const results: SameNConditionComparison[] = [];
+  const presentConditions = new Set(sweepTrials.map((t) => t.condition));
+
+  for (const spec of pairs) {
+    if (!presentConditions.has(spec.fromCondition) || !presentConditions.has(spec.toCondition)) {
+      continue;
+    }
+    for (const n of iterationsList) {
+      const fromTrials = sweepTrials.filter((t) => t.condition === spec.fromCondition && t.iterations === n);
+      const toTrials = sweepTrials.filter((t) => t.condition === spec.toCondition && t.iterations === n);
+      const fromByRound = new Map<number, SweepTrialRecord[]>();
+      const toByRound = new Map<number, SweepTrialRecord[]>();
+      const allRounds = new Set<number>();
+
+      for (const t of fromTrials) {
+        const list = fromByRound.get(t.roundIndex) ?? [];
+        list.push(t);
+        fromByRound.set(t.roundIndex, list);
+        allRounds.add(t.roundIndex);
+      }
+      for (const t of toTrials) {
+        const list = toByRound.get(t.roundIndex) ?? [];
+        list.push(t);
+        toByRound.set(t.roundIndex, list);
+        allRounds.add(t.roundIndex);
+      }
+
+      const guestDeltas: number[] = [];
+      const wallDeltas: number[] = [];
+      const rejectedReasons: string[] = [];
+      const invalidReasons: string[] = [];
+
+      for (const r of Array.from(allRounds).sort((a, b) => a - b)) {
+        const fList = fromByRound.get(r) ?? [];
+        const tList = toByRound.get(r) ?? [];
+        if (fList.length > 1 || tList.length > 1) {
+          const msg = `DUPLICATE_SAME_N_ROUND:N=${n}:round=${r}:from=${fList.length}:to=${tList.length}`;
+          rejectedReasons.push(msg);
+          invalidReasons.push(msg);
+          continue;
+        }
+        const f = fList[0];
+        const t = tList[0];
+        if (!f || !t) {
+          const msg = `MISSING_PAIR_MEMBER:N=${n}:round=${r}`;
+          rejectedReasons.push(msg);
+          invalidReasons.push(msg);
+          continue;
+        }
+        if (f.fixtureId !== t.fixtureId || f.inputKey !== t.inputKey) {
+          const msg = `FIXTURE_OR_INPUT_MISMATCH:N=${n}:round=${r}:${f.fixtureId}/${f.inputKey}!=${t.fixtureId}/${t.inputKey}`;
+          rejectedReasons.push(msg);
+          invalidReasons.push(msg);
+          continue;
+        }
+        if (f.cacheState !== t.cacheState || f.pulmuConfig !== t.pulmuConfig) {
+          const msg = `ENV_MISMATCH:N=${n}:round=${r}`;
+          rejectedReasons.push(msg);
+          invalidReasons.push(msg);
+          continue;
+        }
+        if (!f.ok || f.perfVerdict !== "VALID" || !t.ok || t.perfVerdict !== "VALID") {
+          const msg = `INVALID_TRIAL:N=${n}:round=${r}`;
+          rejectedReasons.push(msg);
+          invalidReasons.push(msg);
+          continue;
+        }
+        if (
+          !isFiniteNum(f.guestDurationMs) ||
+          !isFiniteNum(t.guestDurationMs) ||
+          !isFiniteNum(f.totalWallClockMs) ||
+          !isFiniteNum(t.totalWallClockMs)
+        ) {
+          const msg = `NON_FINITE_METRIC:N=${n}:round=${r}`;
+          rejectedReasons.push(msg);
+          invalidReasons.push(msg);
+          continue;
+        }
+        guestDeltas.push(t.guestDurationMs - f.guestDurationMs);
+        wallDeltas.push(t.totalWallClockMs - f.totalWallClockMs);
+      }
+
+      if (guestDeltas.length < minRequiredPairs) {
+        invalidReasons.push(
+          `INSUFFICIENT_SAME_N_PAIRS:N=${n}:actual=${guestDeltas.length}:required=${minRequiredPairs}`,
+        );
+      }
+      const sufficient = invalidReasons.length === 0;
+
+      results.push({
+        fromCondition: spec.fromCondition,
+        toCondition: spec.toCondition,
+        iterations: n,
+        validPairCount: guestDeltas.length,
+        rejectedPairCount: rejectedReasons.length,
+        rejectedReasons,
+        verdict: sufficient ? "VALID" : "INVALID",
+        invalidReasons,
+        medianGuestDeltaMs: guestDeltas.length > 0 ? medianNullable(guestDeltas) : null,
+        iqrGuestDeltaMs: guestDeltas.length > 0 ? iqrNullable(guestDeltas) : null,
+        guestImprovedCount: guestDeltas.filter((d) => d < 0).length,
+        guestWorsenedCount: guestDeltas.filter((d) => d > 0).length,
+        guestEqualCount: guestDeltas.filter((d) => d === 0).length,
+        medianWallDeltaMs: wallDeltas.length > 0 ? medianNullable(wallDeltas) : null,
+        iqrWallDeltaMs: wallDeltas.length > 0 ? iqrNullable(wallDeltas) : null,
+        wallImprovedCount: wallDeltas.filter((d) => d < 0).length,
+        wallWorsenedCount: wallDeltas.filter((d) => d > 0).length,
+        wallEqualCount: wallDeltas.filter((d) => d === 0).length,
+        note: spec.note,
+      });
+    }
+  }
+
+  return results;
+}
+
+export interface ReaggregatedSweepDiagnostics {
+  mode: "CURRENT_PAIRED_V6" | "LEGACY_MEDIAN_DIFF_ESTIMATE" | "MISSING_SWEEP_TRIALS_V6";
+  note: string;
+  pairedSweepPoints: PairedSweepPointStats[] | null;
+  sameNConditionComparisons: SameNConditionComparison[] | null;
+  legacyUnpairedEstimatePoints: Array<{
+    condition: string;
+    iterations: number;
+    medianGuestDurationMs: number | null;
+    legacyUnpairedGuestLoopOverZeroMs: number | null;
+    legacyUnpairedNsPerCall: number | null;
+  }> | null;
 }
 
 export function reaggregateEvalReport(
@@ -990,6 +1469,20 @@ export function reaggregateEvalReport(
     schemaVersion?: number;
     timestamp?: string;
     trials?: TrialStatsInput[];
+    diagnostics?: {
+      sweepTrials?: SweepTrialRecord[];
+      sweepMetadata?: {
+        conditions?: string[];
+        iterations?: number[];
+      };
+      iterationSweep?: Array<{
+        condition: string;
+        iterations: number;
+        medianGuestDurationMs: number | null;
+        guestLoopOverZeroMs: number | null;
+        nsPerCall: number | null;
+      }>;
+    };
   };
   if (!Array.isArray(obj.trials)) {
     throw new Error("Invalid report JSON: missing trials array");
@@ -1025,11 +1518,71 @@ export function reaggregateEvalReport(
       ? "CURRENT"
       : "LEGACY_UNOBSERVED_NONTRAP";
 
+  let sweepPairingCompatibility: ReaggregatedEvalReport["sweepPairingCompatibility"] = "NOT_PRESENT";
+  let diagnosticsSweepReaggregation: ReaggregatedSweepDiagnostics | null = null;
+  if (obj.diagnostics && Array.isArray(obj.diagnostics.sweepTrials) && obj.diagnostics.sweepTrials.length > 0) {
+    sweepPairingCompatibility = "CURRENT_PAIRED_V6";
+    const conds =
+      obj.diagnostics.sweepMetadata?.conditions ??
+      Array.from(new Set(obj.diagnostics.sweepTrials.map((t) => t.condition)));
+    const iters =
+      obj.diagnostics.sweepMetadata?.iterations ??
+      Array.from(new Set(obj.diagnostics.sweepTrials.map((t) => t.iterations))).sort((a, b) => a - b);
+    diagnosticsSweepReaggregation = {
+      mode: "CURRENT_PAIRED_V6",
+      note: "Re-computed paired per-round N-vs-N0 deltas and same-N cross-condition deltas from persisted sweepTrials",
+      pairedSweepPoints: computePairedSweepStats(obj.diagnostics.sweepTrials, conds, iters),
+      sameNConditionComparisons: computeSameNConditionComparisons(
+        obj.diagnostics.sweepTrials,
+        iters,
+        STANDARD_SWEEP_CONDITION_PAIRS,
+        minPairs,
+      ),
+      legacyUnpairedEstimatePoints: null,
+    };
+  } else if (obj.diagnostics && Array.isArray(obj.diagnostics.iterationSweep) && obj.diagnostics.iterationSweep.length > 0) {
+    if (sourceSchemaVersion !== null && sourceSchemaVersion >= 6) {
+      sweepPairingCompatibility = "MISSING_SWEEP_TRIALS_V6";
+      diagnosticsSweepReaggregation = {
+        mode: "MISSING_SWEEP_TRIALS_V6",
+        note: "schemaVersion >= 6 report is missing required diagnostics.sweepTrials; refusing to treat as legacy or fabricate paired deltas",
+        pairedSweepPoints: null,
+        sameNConditionComparisons: null,
+        legacyUnpairedEstimatePoints: null,
+      };
+    } else {
+      sweepPairingCompatibility = "LEGACY_MEDIAN_DIFF_ESTIMATE";
+      diagnosticsSweepReaggregation = {
+        mode: "LEGACY_MEDIAN_DIFF_ESTIMATE",
+        note: "Legacy report (schemaVersion <= 5) lacks per-round sweepTrials; retained only as unpaired median(N) - median(0) estimate without fabricating paired deltas",
+        pairedSweepPoints: null,
+        sameNConditionComparisons: null,
+        legacyUnpairedEstimatePoints: obj.diagnostics.iterationSweep.map((pt) => ({
+          condition: pt.condition,
+          iterations: pt.iterations,
+          medianGuestDurationMs: pt.medianGuestDurationMs,
+          legacyUnpairedGuestLoopOverZeroMs: pt.guestLoopOverZeroMs,
+          legacyUnpairedNsPerCall: pt.nsPerCall,
+        })),
+      };
+    }
+  } else if (obj.diagnostics && sourceSchemaVersion !== null && sourceSchemaVersion >= 6) {
+    sweepPairingCompatibility = "MISSING_SWEEP_TRIALS_V6";
+    diagnosticsSweepReaggregation = {
+      mode: "MISSING_SWEEP_TRIALS_V6",
+      note: "schemaVersion >= 6 report includes diagnostics without sweepTrials; missing-evidence condition flagged",
+      pairedSweepPoints: null,
+      sameNConditionComparisons: null,
+      legacyUnpairedEstimatePoints: null,
+    };
+  }
+
   return {
     reaggregatedAt: new Date().toISOString(),
     sourceSchemaVersion,
     sourceTimestamp: typeof obj.timestamp === "string" ? obj.timestamp : null,
     legacyObservationCompatibility,
+    sweepPairingCompatibility,
     totalTrials: obj.trials.length,
     eligibleTrialCount: obj.trials.length - excludedTrials.length,
     excludedTrialCount: excludedTrials.length,
@@ -1040,5 +1593,6 @@ export function reaggregateEvalReport(
     summary,
     excludedTrials,
     pairedEffectDecomposition,
+    diagnosticsSweepReaggregation,
   };
 }

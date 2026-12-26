@@ -254,6 +254,10 @@ export interface DiagnosticsSweepPointInput {
   medianTotalWallClockMs: number | null;
   guestLoopOverZeroMs: number | null;
   nsPerCall: number | null;
+  validPairCount?: number;
+  rejectedPairCount?: number;
+  medianPairedGuestLoopDeltaMs?: number | null;
+  medianPairedNsPerIteration?: number | null;
   subTrialIds: string[];
   subTrialFailures: string[];
 }
@@ -265,6 +269,17 @@ export interface DiagnosticsCheckInput {
   expectedTrialsPerPoint: number;
   warmups: Array<{ key: string; ok: boolean; error: string | null }>;
   points: DiagnosticsSweepPointInput[];
+  /** When true (schemaVersion >= 6), paired sweep fields, raw sweepTrialCount, and sameNConditionComparisons are mandatory. */
+  requirePairedV6?: boolean;
+  sweepTrialCount?: number;
+  abiCheckCallsAtN0?: number;
+  sameNConditionComparisons?: Array<{
+    fromCondition: string;
+    toCondition: string;
+    iterations: number;
+    verdict: "VALID" | "INVALID";
+    invalidReasons: string[];
+  }>;
 }
 
 export interface DiagnosticsCheckResult {
@@ -326,6 +341,84 @@ export function judgeDiagnostics(input: DiagnosticsCheckInput): DiagnosticsCheck
     }
     if (pt.iterations > 0 && (pt.nsPerCall === null || !Number.isFinite(pt.nsPerCall))) {
       reasons.push(`DIAG_NON_FINITE_NS_PER_CALL:${pKey}`);
+    }
+    const abiCalls = input.abiCheckCallsAtN0 ?? 10;
+    const isBaselineNoWasm =
+      pt.condition === "A0_unmodified_execute_control" ||
+      pt.condition === "A_upstream_execute_standard" ||
+      pt.condition === "B_winecute_delivery";
+    const isWasmCondition =
+      pt.condition === "C_upstream_execute_plus_win32_mbt" ||
+      pt.condition === "D_winecute_delivery_plus_win32_mbt" ||
+      pt.condition === "E_upstream_execute_plus_win32_mbt_direct" ||
+      pt.condition === "F_winecute_delivery_plus_win32_mbt_direct" ||
+      pt.condition === "G_upstream_execute_plus_win32_mbt_nontrap" ||
+      pt.condition === "H_winecute_delivery_plus_win32_mbt_nontrap";
+    if (isBaselineNoWasm && pt.expectedMulDivCalls !== 0) {
+      reasons.push(
+        `DIAG_EXPECTED_MULDIV_CALLS_MISMATCH:${pKey}:expected=0:actual=${pt.expectedMulDivCalls}`,
+      );
+    } else if (isWasmCondition && pt.expectedMulDivCalls !== pt.iterations + abiCalls) {
+      reasons.push(
+        `DIAG_EXPECTED_MULDIV_CALLS_MISMATCH:${pKey}:expected=${pt.iterations + abiCalls}:actual=${pt.expectedMulDivCalls}`,
+      );
+    }
+
+    if (input.requirePairedV6) {
+      if (pt.validPairCount === undefined) {
+        reasons.push(`DIAG_MISSING_VALID_PAIR_COUNT:${pKey}`);
+      }
+      if (pt.rejectedPairCount === undefined) {
+        reasons.push(`DIAG_MISSING_REJECTED_PAIR_COUNT:${pKey}`);
+      }
+      if (pt.medianPairedGuestLoopDeltaMs === undefined) {
+        reasons.push(`DIAG_MISSING_PAIRED_LOOP_DELTA:${pKey}`);
+      }
+      if (pt.iterations > 0 && pt.medianPairedNsPerIteration === undefined) {
+        reasons.push(`DIAG_MISSING_PAIRED_NS_PER_ITER:${pKey}`);
+      }
+    }
+    if (pt.validPairCount !== undefined && pt.validPairCount !== input.expectedTrialsPerPoint) {
+      reasons.push(
+        `DIAG_VALID_PAIR_COUNT_MISMATCH:${pKey}:expected=${input.expectedTrialsPerPoint}:actual=${pt.validPairCount}`,
+      );
+    }
+    if (pt.rejectedPairCount !== undefined && pt.rejectedPairCount > 0) {
+      reasons.push(`DIAG_REJECTED_PAIRS:${pKey}:count=${pt.rejectedPairCount}`);
+    }
+    if (
+      pt.medianPairedGuestLoopDeltaMs !== undefined &&
+      (pt.medianPairedGuestLoopDeltaMs === null || !Number.isFinite(pt.medianPairedGuestLoopDeltaMs))
+    ) {
+      reasons.push(`DIAG_NON_FINITE_PAIRED_LOOP_DELTA:${pKey}`);
+    }
+    if (
+      pt.iterations > 0 &&
+      pt.medianPairedNsPerIteration !== undefined &&
+      (pt.medianPairedNsPerIteration === null || !Number.isFinite(pt.medianPairedNsPerIteration))
+    ) {
+      reasons.push(`DIAG_NON_FINITE_PAIRED_NS_PER_ITER:${pKey}`);
+    }
+  }
+
+  if (input.requirePairedV6) {
+    const expectedTotalSweepTrials =
+      input.expectedConditions.length * input.expectedIterations.length * input.expectedTrialsPerPoint;
+    if (input.sweepTrialCount === undefined || input.sweepTrialCount !== expectedTotalSweepTrials) {
+      reasons.push(
+        `DIAG_SWEEP_TRIAL_COUNT_MISMATCH:expected=${expectedTotalSweepTrials}:actual=${input.sweepTrialCount ?? "missing"}`,
+      );
+    }
+    if (!input.sameNConditionComparisons || input.sameNConditionComparisons.length === 0) {
+      reasons.push("DIAG_MISSING_SAME_N_COMPARISONS");
+    }
+  }
+
+  for (const cmp of input.sameNConditionComparisons ?? []) {
+    if (cmp.verdict !== "VALID") {
+      reasons.push(
+        `DIAG_SAME_N_COMPARISON_INVALID:${cmp.fromCondition}->${cmp.toCondition}:N${cmp.iterations}:${cmp.invalidReasons.join(",")}`,
+      );
     }
   }
 

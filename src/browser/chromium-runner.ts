@@ -42,18 +42,25 @@ import type {
   StructuredFailure,
 } from "./eval-judge.ts";
 import {
+  buildBalancedSweepSchedule,
   computeExclusiveTransferBreakdown,
   computePairedEffectDecomposition,
+  computePairedSweepStats,
+  computeSameNConditionComparisons,
   iqrNullable,
   medianNullable,
   normalizeTransferPathname,
   STANDARD_EFFECT_PAIRS,
+  STANDARD_SWEEP_CONDITION_PAIRS,
   summarizeConditionGroups,
 } from "./eval-stats.ts";
 import type {
   ConditionSummaryStatsV4,
   ExcludedTrialRecord,
   PairedEffectComparisonEntry,
+  PairedSweepPointStats,
+  SameNConditionComparison,
+  SweepTrialRecord,
 } from "./eval-stats.ts";
 
 interface CdpWebSocket {
@@ -198,23 +205,22 @@ export interface ArtifactIdentifiers {
   processWasmSha256: string | null;
 }
 
-export interface DiagnosticSweepPoint {
-  condition: string;
-  executeVariant: ExecuteVariant;
-  iterations: number;
-  expectedMulDivCalls: number;
-  trials: number;
-  passCount: number;
-  validPerfCount: number;
-  medianDeliveryPrepMs: number | null;
-  medianFirstResponseMs: number | null;
-  medianGuestDurationMs: number | null;
-  iqrGuestDurationMs: number | null;
-  medianTotalWallClockMs: number | null;
-  guestLoopOverZeroMs: number | null;
-  nsPerCall: number | null;
-  subTrialIds: string[];
-  subTrialFailures: string[];
+export type DiagnosticSweepPoint = PairedSweepPointStats;
+
+export interface SweepScheduleMetadata {
+  rngSeed: number;
+  strategy: "balanced_round_cyclic_reversed_n_and_condition";
+  rounds: number;
+  iterations: number[];
+  conditions: string[];
+  fixtureId: string;
+  seed: number;
+  branch: "a" | "b";
+  cacheState: "warm";
+  pulmuConfig: string;
+  abiCheckCallsAtN0: number;
+  primaryMetric: "same_N_paired_guest_and_wall_delta";
+  secondaryMetric: "paired_loop_increment_ns_per_iteration_not_single_api_latency";
 }
 
 export interface BrowserEvalDiagnostics {
@@ -223,7 +229,10 @@ export interface BrowserEvalDiagnostics {
   passed: boolean | null;
   reasons: string[];
   warmups: Array<{ key: string; ok: boolean; error: string | null }>;
+  sweepMetadata: SweepScheduleMetadata;
+  sweepTrials: SweepTrialRecord[];
   iterationSweep: DiagnosticSweepPoint[];
+  sameNConditionComparisons: SameNConditionComparison[];
   stageBreakdownSummary: Array<{
     condition: string;
     cacheState: "cold" | "warm";
@@ -235,7 +244,7 @@ export interface BrowserEvalDiagnostics {
 }
 
 export interface BrowserEvalReport {
-  schemaVersion: 5;
+  schemaVersion: 6;
   kind: "chromium_execute_smoke_ab" | "chromium_execute_integrated_abcd";
   integratedPassEligible: boolean;
   functionalPassed: boolean;
@@ -919,7 +928,7 @@ export async function runSingleChromiumTrial(params: {
         entryPrologueAfterBindHex,
         entryPrologueAfterRunHex,
         staleBindingDetected,
-        schemaVersion: 5,
+        schemaVersion: 6,
       },
       params.oracle,
     );
@@ -1391,7 +1400,7 @@ export async function runBrowserEvalSuite(options: {
       oracleOk: false,
     });
     return {
-      schemaVersion: 5,
+      schemaVersion: 6,
       kind: reportKind,
       integratedPassEligible: false,
       functionalPassed: false,
@@ -2392,6 +2401,9 @@ export async function runBrowserEvalSuite(options: {
   if (diagRequested) {
     const sweepIterations = [0, 1000, 10000, 100000, 500000];
     const sweepTrialsPerPoint = 5;
+    const sweepRngSeed = (seed * 1009 + 7) >>> 0;
+    const sweepFixtureId = "probe_muldiv";
+    const sweepPulmuConfig = "default";
     const sweepConditions = conditions.filter(
       (c) =>
         c.name === "A_upstream_execute_standard" ||
@@ -2399,6 +2411,7 @@ export async function runBrowserEvalSuite(options: {
         c.name === "E_upstream_execute_plus_win32_mbt_direct" ||
         c.name === "G_upstream_execute_plus_win32_mbt_nontrap",
     );
+    const sweepCondMap = new Map(sweepConditions.map((c) => [c.name, c]));
     const sweepOracles = new Map<number, ReferenceOracle>();
     for (const n of sweepIterations) {
       sweepOracles.set(
@@ -2413,12 +2426,14 @@ export async function runBrowserEvalSuite(options: {
       );
     }
 
-    const iterationSweep: DiagnosticSweepPoint[] = [];
     const diagWarmups: Array<{ key: string; ok: boolean; error: string | null }> = [];
     const diagServers = new Map<string, RunningDeliveryServer>();
     const diagProfiles = new Map<string, string>();
+    const diagProfileIds = new Map<string, string>();
     const diagWarmOk = new Map<string, boolean>();
-    const diagBuckets = new Map<string, ChromiumTrialResult[]>();
+    const sweepTrials: SweepTrialRecord[] = [];
+    let iterationSweep: DiagnosticSweepPoint[] = [];
+    let sameNConditionComparisons: SameNConditionComparison[] = [];
 
     try {
       for (const cond of sweepConditions) {
@@ -2440,6 +2455,7 @@ export async function runBrowserEvalSuite(options: {
         const prof = mkdtempSync(path.join(os.tmpdir(), `winecute-diag-sweep-${cond.name}-`));
         diagServers.set(cond.name, srv);
         diagProfiles.set(cond.name, prof);
+        diagProfileIds.set(cond.name, `diag-sweep-${cond.name}`);
 
         // Warmup once and verify it succeeded
         srv.setTrialInput({ trialId: `diag_warmup_${cond.name}`, seed, iterations: 1000, branch: "a" });
@@ -2471,82 +2487,81 @@ export async function runBrowserEvalSuite(options: {
         });
       }
 
-      // Interleaved execution across A/C/E/G (rotated condition order per round k)
-      for (const n of sweepIterations) {
-        for (let k = 1; k <= sweepTrialsPerPoint; k++) {
-          for (let offset = 0; offset < sweepConditions.length; offset++) {
-            const cond = sweepConditions[(k - 1 + offset) % sweepConditions.length]!;
-            const srv = diagServers.get(cond.name)!;
-            const prof = diagProfiles.get(cond.name)!;
-            const expectedCalls = cond.enableWin32MbtMulDiv ? n + PROBE_ABI_MULDIV_CALLS : 0;
-            const tid = `diag_${cond.name}_N${n}_${k}`;
-            srv.setTrialInput({ trialId: tid, seed, iterations: n, branch: "a" });
-            const { trial } = await runSingleChromiumTrial({
-              trialId: tid,
-              chromeBin,
-              baseUrl: srv.baseUrl,
-              condition: `DIAG_${cond.name}`,
-              executeVariant: cond.executeVariant,
-              deliveryMode: cond.mode,
-              cacheState: "warm",
-              branch: "a",
-              trialIndex: k,
-              profileDir: prof,
-              oracle: sweepOracles.get(n),
-              warmupOk: diagWarmOk.get(cond.name) ?? false,
-              expectedMuldivWasmCalls: expectedCalls,
-              expectHookBound: cond.expectHookBound,
-              expectNonTrap: cond.expectNonTrap,
-              expectInt3PositiveControl: cond.expectInt3PositiveControl,
-              summarizeServer: srv.summarizeTransfer,
-              resetServerLog: srv.resetTransferLog,
-            });
-            const bKey = `${cond.name}:N${n}`;
-            const list = diagBuckets.get(bKey) ?? [];
-            list.push(trial);
-            diagBuckets.set(bKey, list);
-          }
-        }
+      // Order-balanced execution across BOTH N and conditions (5 rounds, cyclic + reversed N and condition order)
+      const schedule = buildBalancedSweepSchedule({
+        conditions: sweepConditions.map((c) => c.name),
+        iterations: sweepIterations,
+        rounds: sweepTrialsPerPoint,
+        rngSeed: sweepRngSeed,
+      });
+      for (const slot of schedule) {
+        const cond = sweepCondMap.get(slot.condition)!;
+        const srv = diagServers.get(cond.name)!;
+        const prof = diagProfiles.get(cond.name)!;
+        const expectedWasmCalls = cond.enableWin32MbtMulDiv
+          ? slot.iterations + PROBE_ABI_MULDIV_CALLS
+          : 0;
+        const tid = `diag_${cond.name}_N${slot.iterations}_r${slot.roundIndex}_seq${slot.executionOrder}`;
+        srv.setTrialInput({ trialId: tid, seed, iterations: slot.iterations, branch: "a" });
+        const { trial } = await runSingleChromiumTrial({
+          trialId: tid,
+          chromeBin,
+          baseUrl: srv.baseUrl,
+          condition: `DIAG_${cond.name}`,
+          executeVariant: cond.executeVariant,
+          deliveryMode: cond.mode,
+          cacheState: "warm",
+          branch: "a",
+          trialIndex: slot.roundIndex,
+          profileDir: prof,
+          oracle: sweepOracles.get(slot.iterations),
+          warmupOk: diagWarmOk.get(cond.name) ?? false,
+          expectedMuldivWasmCalls: expectedWasmCalls,
+          expectHookBound: cond.expectHookBound,
+          expectNonTrap: cond.expectNonTrap,
+          expectInt3PositiveControl: cond.expectInt3PositiveControl,
+          summarizeServer: srv.summarizeTransfer,
+          resetServerLog: srv.resetTransferLog,
+        });
+        sweepTrials.push({
+          trialId: trial.trialId,
+          executionOrder: slot.executionOrder,
+          roundIndex: slot.roundIndex,
+          condition: cond.name,
+          executeVariant: cond.executeVariant,
+          fixtureId: sweepFixtureId,
+          inputKey: `${seed}:${slot.iterations}:a`,
+          seed,
+          iterations: slot.iterations,
+          branch: "a",
+          cacheState: "warm",
+          profileDirId: diagProfileIds.get(cond.name)!,
+          pulmuConfig: sweepPulmuConfig,
+          ok: trial.ok,
+          perfVerdict: trial.perfVerdict,
+          judgmentReasons: trial.judgmentReasons,
+          perfInvalidReasons: trial.perfInvalidReasons,
+          deliveryPrepMs: trial.deliveryPrepMs,
+          firstResponseMs: trial.firstResponseMs,
+          guestDurationMs: trial.guestDurationMs,
+          totalWallClockMs: trial.totalWallClockMs,
+          fixtureMulDivCalls: trial.fixtureMulDivCalls,
+          expectedMulDivCalls: expectedWasmCalls,
+          expectedGuestMulDivCalls: slot.iterations + PROBE_ABI_MULDIV_CALLS,
+        });
       }
 
-      for (const cond of sweepConditions) {
-        let baselineZeroGuestMs: number | null = null;
-        for (const n of sweepIterations) {
-          const subTrials = diagBuckets.get(`${cond.name}:N${n}`) ?? [];
-          const passed = subTrials.filter((t) => t.ok);
-          const validPerf = subTrials.filter((t) => t.ok && t.perfVerdict === "VALID");
-          const medGuest = medianNullable(validPerf.map((t) => t.guestDurationMs));
-          const iqrGuest = iqrNullable(validPerf.map((t) => t.guestDurationMs));
-          if (n === 0) {
-            baselineZeroGuestMs = medGuest;
-          }
-          const guestLoopOverZeroMs =
-            medGuest !== null && baselineZeroGuestMs !== null ? medGuest - baselineZeroGuestMs : null;
-          const nsPerCall =
-            n > 0 && guestLoopOverZeroMs !== null ? (guestLoopOverZeroMs * 1_000_000) / n : null;
-          const subTrialFailures = subTrials
-            .filter((t) => !t.ok || t.perfVerdict !== "VALID")
-            .map((t) => `${t.trialId}:${[...t.judgmentReasons, ...t.perfInvalidReasons].join(",")}`);
-          iterationSweep.push({
-            condition: cond.name,
-            executeVariant: cond.executeVariant,
-            iterations: n,
-            expectedMulDivCalls: n + PROBE_ABI_MULDIV_CALLS,
-            trials: subTrials.length,
-            passCount: passed.length,
-            validPerfCount: validPerf.length,
-            medianDeliveryPrepMs: medianNullable(validPerf.map((t) => t.deliveryPrepMs)),
-            medianFirstResponseMs: medianNullable(validPerf.map((t) => t.firstResponseMs)),
-            medianGuestDurationMs: medGuest,
-            iqrGuestDurationMs: iqrGuest,
-            medianTotalWallClockMs: medianNullable(validPerf.map((t) => t.totalWallClockMs)),
-            guestLoopOverZeroMs,
-            nsPerCall,
-            subTrialIds: subTrials.map((t) => t.trialId),
-            subTrialFailures,
-          });
-        }
-      }
+      iterationSweep = computePairedSweepStats(
+        sweepTrials,
+        sweepConditions.map((c) => c.name),
+        sweepIterations,
+      );
+      sameNConditionComparisons = computeSameNConditionComparisons(
+        sweepTrials,
+        sweepIterations,
+        STANDARD_SWEEP_CONDITION_PAIRS,
+        sweepTrialsPerPoint,
+      );
     } finally {
       for (const srv of diagServers.values()) {
         await srv.close();
@@ -2566,6 +2581,10 @@ export async function runBrowserEvalSuite(options: {
         ...pt,
         expectedTrialsPerPoint: sweepTrialsPerPoint,
       })),
+      requirePairedV6: true,
+      sweepTrialCount: sweepTrials.length,
+      abiCheckCallsAtN0: PROBE_ABI_MULDIV_CALLS,
+      sameNConditionComparisons,
     });
 
     const stageBreakdownSummary = Object.entries(summary).map(([key, st]) => {
@@ -2586,13 +2605,32 @@ export async function runBrowserEvalSuite(options: {
       };
     });
 
+    const sweepMetadata: SweepScheduleMetadata = {
+      rngSeed: sweepRngSeed,
+      strategy: "balanced_round_cyclic_reversed_n_and_condition",
+      rounds: sweepTrialsPerPoint,
+      iterations: sweepIterations,
+      conditions: sweepConditions.map((c) => c.name),
+      fixtureId: sweepFixtureId,
+      seed,
+      branch: "a",
+      cacheState: "warm",
+      pulmuConfig: sweepPulmuConfig,
+      abiCheckCallsAtN0: PROBE_ABI_MULDIV_CALLS,
+      primaryMetric: "same_N_paired_guest_and_wall_delta",
+      secondaryMetric: "paired_loop_increment_ns_per_iteration_not_single_api_latency",
+    };
+
     diagnostics = {
-      note: "Diagnostic-only interleaved N-scaling sweep (warm, 5 trials/point across A/C/E/G, zero per-call timers) and benchmark stage breakdown",
+      note: "Order-balanced N-scaling sweep (warm, 5 rounds balancing both N and A/C/E/G condition order; primary = same-N paired guest/wall delta; secondary = paired loop-increment ns/iteration, NOT single-API latency; N=0 includes 10 ABI check calls)",
       status: diagCheck.status,
       passed: diagCheck.passed,
       reasons: diagCheck.reasons,
       warmups: diagWarmups,
+      sweepMetadata,
+      sweepTrials,
       iterationSweep,
+      sameNConditionComparisons,
       stageBreakdownSummary,
     };
   }
@@ -2624,7 +2662,7 @@ export async function runBrowserEvalSuite(options: {
     (!diagRequested || diagCheck.status === "PASS");
 
   return {
-    schemaVersion: 5,
+    schemaVersion: 6,
     kind: reportKind,
     integratedPassEligible: sched.integratedPassEligible,
     functionalPassed,
