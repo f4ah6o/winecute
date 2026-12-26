@@ -22,6 +22,8 @@ export interface ExclusiveTransferBreakdown {
   inFlightPlannedBytes: number;
   duplicateCompletedUrlCount: number;
   classificationInvariantOk: boolean;
+  transferLogPresent?: boolean;
+  transferLogIssue?: string | null;
 }
 
 export function normalizeTransferPathname(urlOrPath: string): string {
@@ -159,6 +161,9 @@ export interface TrialStatsInput {
   condition: string;
   executeVariant: string;
   cacheState: "cold" | "warm";
+  branch?: string;
+  inputKey?: string;
+  iterations?: number;
   trialIndex: number;
   ok: boolean;
   judgmentReasons?: string[];
@@ -173,6 +178,7 @@ export interface TrialStatsInput {
   totalWallClockMs: number;
   networkSettledMs: number;
   serverTransfer: {
+    requests?: number;
     finishedBodyBytes: number;
     variableControlBytes: number;
     fixedAssetFinishedBytes: number;
@@ -265,9 +271,23 @@ export interface UrlByteDiffEntry {
 export interface PairedMetricDelta {
   denominator: string;
   validPairCount: number;
+  excludedPairCount: number;
+  totalEligiblePairs: number;
+  verdict: "VALID" | "INVALID";
+  invalidReason: string | null;
   medianDelta: number | null;
   iqrDelta: number | null;
 }
+
+export const REQUIRED_COMPARISON_METRICS = [
+  "total_completed_bytes",
+  "other_assets_excl_pulmu_bytes",
+  "async_pulmu_bytes",
+  "control_bytes",
+  "guest_duration_ms",
+  "wall_clock_ms",
+  "first_response_ms",
+] as const;
 
 export interface PairedEffectComparisonEntry {
   fromCondition: string;
@@ -275,6 +295,9 @@ export interface PairedEffectComparisonEntry {
   cacheState: "cold" | "warm";
   effectKind: EffectPairSpec["effectKind"];
   minRequiredPairs: number;
+  requiredMetrics: ReadonlyArray<string>;
+  totalTrialCountFrom: number;
+  totalTrialCountTo: number;
   validPairCount: number;
   droppedPairCount: number;
   droppedRounds: Array<{ trialIndex: number; reason: string }>;
@@ -381,27 +404,125 @@ export function isTrialComparisonEligible(trial: TrialStatsInput): boolean {
 }
 
 export function getTrialTransferBreakdown(trial: TrialStatsInput): ExclusiveTransferBreakdown {
-  if (Array.isArray(trial.serverTransfer.records) && trial.serverTransfer.records.length > 0) {
-    return computeExclusiveTransferBreakdown(trial.serverTransfer.records);
+  if (!trial.serverTransfer || typeof trial.serverTransfer !== "object") {
+    return {
+      completedRequests: 0,
+      completedBodyBytes: Number.NaN,
+      controlCompletedBytes: Number.NaN,
+      asyncPulmuCompletedBytes: Number.NaN,
+      otherAssetsCompletedBytes: Number.NaN,
+      non200CompletedBytes: 0,
+      abortedBodyBytes: 0,
+      inFlightPlannedBytes: 0,
+      duplicateCompletedUrlCount: 0,
+      classificationInvariantOk: false,
+      transferLogPresent: false,
+      transferLogIssue: "MISSING_SERVER_TRANSFER_OBJECT",
+    };
   }
-  const completed = Number.isFinite(trial.serverTransfer.completedBodyBytes)
+  const records = trial.serverTransfer.records;
+  if (Array.isArray(records) && records.length > 0) {
+    const bd = computeExclusiveTransferBreakdown(records);
+    return {
+      ...bd,
+      transferLogPresent: true,
+      transferLogIssue: null,
+    };
+  }
+
+  // Empty or absent records: distinguish real warm 0-byte browser-cache hit from missing delivery log
+  const hasExplicitCompleted =
+    typeof trial.serverTransfer.completedBodyBytes === "number" &&
+    Number.isFinite(trial.serverTransfer.completedBodyBytes);
+  const hasExplicitFinished =
+    typeof trial.serverTransfer.finishedBodyBytes === "number" &&
+    Number.isFinite(trial.serverTransfer.finishedBodyBytes);
+  const cachedReqCount =
+    trial.browserTransfer &&
+    typeof trial.browserTransfer.cachedRequests === "number" &&
+    Number.isFinite(trial.browserTransfer.cachedRequests)
+      ? trial.browserTransfer.cachedRequests
+      : 0;
+
+  if (!Array.isArray(records)) {
+    if (!hasExplicitCompleted && !hasExplicitFinished) {
+      return {
+        completedRequests: 0,
+        completedBodyBytes: Number.NaN,
+        controlCompletedBytes: Number.NaN,
+        asyncPulmuCompletedBytes: Number.NaN,
+        otherAssetsCompletedBytes: Number.NaN,
+        non200CompletedBytes: 0,
+        abortedBodyBytes: 0,
+        inFlightPlannedBytes: 0,
+        duplicateCompletedUrlCount: 0,
+        classificationInvariantOk: false,
+        transferLogPresent: false,
+        transferLogIssue: "MISSING_TRANSFER_RECORDS_AND_TOTALS",
+      };
+    }
+  } else if (records.length === 0) {
+    const reportedBytes = hasExplicitCompleted
+      ? trial.serverTransfer.completedBodyBytes!
+      : hasExplicitFinished
+        ? trial.serverTransfer.finishedBodyBytes
+        : Number.NaN;
+    // A real warm 0-byte run MUST have browser cache hits (cachedRequests > 0) and 0 server bytes.
+    // A cold run with 0 records and 0 bytes (or warm with 0 records, 0 bytes, and 0 cachedRequests) is a missing delivery log!
+    const isRealWarmZeroByte =
+      trial.cacheState === "warm" &&
+      cachedReqCount > 0 &&
+      Number.isFinite(reportedBytes) &&
+      reportedBytes === 0;
+    if (!isRealWarmZeroByte && (!Number.isFinite(reportedBytes) || reportedBytes === 0)) {
+      return {
+        completedRequests: 0,
+        completedBodyBytes: Number.NaN,
+        controlCompletedBytes: Number.NaN,
+        asyncPulmuCompletedBytes: Number.NaN,
+        otherAssetsCompletedBytes: Number.NaN,
+        non200CompletedBytes: 0,
+        abortedBodyBytes: 0,
+        inFlightPlannedBytes: 0,
+        duplicateCompletedUrlCount: 0,
+        classificationInvariantOk: false,
+        transferLogPresent: false,
+        transferLogIssue:
+          trial.cacheState === "cold"
+            ? "MISSING_DELIVERY_LOG_COLD_ZERO_RECORDS"
+            : "MISSING_DELIVERY_LOG_WARM_ZERO_CACHE_AND_RECORDS",
+      };
+    }
+  }
+
+  const completed = hasExplicitCompleted
     ? trial.serverTransfer.completedBodyBytes!
-    : Number.isFinite(trial.serverTransfer.finishedBodyBytes)
+    : hasExplicitFinished
       ? trial.serverTransfer.finishedBodyBytes
-      : 0;
-  const control = Number.isFinite(trial.serverTransfer.controlCompletedBytes)
-    ? trial.serverTransfer.controlCompletedBytes!
-    : Number.isFinite(trial.serverTransfer.variableControlBytes)
-      ? trial.serverTransfer.variableControlBytes
-      : 0;
-  const asyncPulmu = Number.isFinite(trial.serverTransfer.asyncPulmuCompletedBytes)
-    ? trial.serverTransfer.asyncPulmuCompletedBytes!
-    : Number.isFinite(trial.transferWindows?.afterNetworkSettle?.asyncPulmuBytes)
-      ? trial.transferWindows!.afterNetworkSettle!.asyncPulmuBytes!
-      : 0;
-  const otherAssets = Number.isFinite(trial.serverTransfer.otherAssetsCompletedBytes)
-    ? trial.serverTransfer.otherAssetsCompletedBytes!
-    : completed - control - asyncPulmu;
+      : Number.NaN;
+  const control =
+    typeof trial.serverTransfer.controlCompletedBytes === "number" &&
+    Number.isFinite(trial.serverTransfer.controlCompletedBytes)
+      ? trial.serverTransfer.controlCompletedBytes
+      : typeof trial.serverTransfer.variableControlBytes === "number" &&
+          Number.isFinite(trial.serverTransfer.variableControlBytes)
+        ? trial.serverTransfer.variableControlBytes
+        : 0;
+  const asyncPulmu =
+    typeof trial.serverTransfer.asyncPulmuCompletedBytes === "number" &&
+    Number.isFinite(trial.serverTransfer.asyncPulmuCompletedBytes)
+      ? trial.serverTransfer.asyncPulmuCompletedBytes
+      : typeof trial.transferWindows?.afterNetworkSettle?.asyncPulmuBytes === "number" &&
+          Number.isFinite(trial.transferWindows.afterNetworkSettle.asyncPulmuBytes)
+        ? trial.transferWindows.afterNetworkSettle.asyncPulmuBytes
+        : 0;
+  const otherAssets =
+    typeof trial.serverTransfer.otherAssetsCompletedBytes === "number" &&
+    Number.isFinite(trial.serverTransfer.otherAssetsCompletedBytes)
+      ? trial.serverTransfer.otherAssetsCompletedBytes
+      : Number.isFinite(completed)
+        ? completed - control - asyncPulmu
+        : Number.NaN;
   return {
     completedRequests: 0,
     completedBodyBytes: completed,
@@ -412,7 +533,12 @@ export function getTrialTransferBreakdown(trial: TrialStatsInput): ExclusiveTran
     abortedBodyBytes: 0,
     inFlightPlannedBytes: 0,
     duplicateCompletedUrlCount: 0,
-    classificationInvariantOk: completed === control + asyncPulmu + otherAssets,
+    classificationInvariantOk:
+      Number.isFinite(completed) &&
+      Number.isFinite(otherAssets) &&
+      completed === control + asyncPulmu + otherAssets,
+    transferLogPresent: Number.isFinite(completed),
+    transferLogIssue: Number.isFinite(completed) ? null : "NON_FINITE_TRANSFER_TOTAL",
   };
 }
 
@@ -534,29 +660,84 @@ export function computePairedEffectDecomposition(
         continue;
       }
 
-      const fromByRound = new Map<number, TrialStatsInput>();
-      const toByRound = new Map<number, TrialStatsInput>();
+      const fromByRound = new Map<number, TrialStatsInput[]>();
+      const toByRound = new Map<number, TrialStatsInput[]>();
       const allRounds = new Set<number>();
+      const seenBranches = new Set<string>();
+      const seenInputs = new Set<string>();
       for (const t of fromGroup) {
-        fromByRound.set(t.trialIndex, t);
+        const list = fromByRound.get(t.trialIndex) ?? [];
+        list.push(t);
+        fromByRound.set(t.trialIndex, list);
         allRounds.add(t.trialIndex);
+        if (t.branch) seenBranches.add(t.branch);
+        if (t.inputKey) seenInputs.add(t.inputKey);
       }
       for (const t of toGroup) {
-        toByRound.set(t.trialIndex, t);
+        const list = toByRound.get(t.trialIndex) ?? [];
+        list.push(t);
+        toByRound.set(t.trialIndex, list);
         allRounds.add(t.trialIndex);
+        if (t.branch) seenBranches.add(t.branch);
+        if (t.inputKey) seenInputs.add(t.inputKey);
       }
 
       const validPairs: Array<{ round: number; from: TrialStatsInput; to: TrialStatsInput }> = [];
       const droppedRounds: Array<{ trialIndex: number; reason: string }> = [];
+      const invalidReasons: string[] = [];
+
+      if (seenBranches.size > 1) {
+        invalidReasons.push(`MIXED_BRANCHES_IN_PAIR:${Array.from(seenBranches).sort().join(",")}`);
+      }
+      if (seenInputs.size > 1) {
+        invalidReasons.push(`MIXED_INPUTS_IN_PAIR:${Array.from(seenInputs).sort().join(",")}`);
+      }
 
       for (const round of Array.from(allRounds).sort((a, b) => a - b)) {
-        const f = fromByRound.get(round);
-        const t = toByRound.get(round);
+        const fList = fromByRound.get(round) ?? [];
+        const tList = toByRound.get(round) ?? [];
+        if (fList.length > 1 || tList.length > 1) {
+          const dupParts: string[] = [];
+          if (fList.length > 1) {
+            dupParts.push(`DUPLICATE_FROM_ROUND:${spec.fromCondition}:round=${round}:count=${fList.length}`);
+          }
+          if (tList.length > 1) {
+            dupParts.push(`DUPLICATE_TO_ROUND:${spec.toCondition}:round=${round}:count=${tList.length}`);
+          }
+          const dupMsg = dupParts.join("; ");
+          droppedRounds.push({ trialIndex: round, reason: dupMsg });
+          invalidReasons.push(dupMsg);
+          continue;
+        }
+        const f = fList[0];
+        const t = tList[0];
         if (!f || !t) {
           droppedRounds.push({
             trialIndex: round,
             reason: !f ? `MISSING_FROM:${spec.fromCondition}` : `MISSING_TO:${spec.toCondition}`,
           });
+          continue;
+        }
+        if ((f.branch ?? "a") !== (t.branch ?? "a")) {
+          const msg = `BRANCH_MISMATCH_ROUND:${round}:from=${f.branch ?? "a"}:to=${t.branch ?? "a"}`;
+          droppedRounds.push({ trialIndex: round, reason: msg });
+          invalidReasons.push(msg);
+          continue;
+        }
+        if ((f.inputKey ?? "") !== (t.inputKey ?? "")) {
+          const msg = `INPUT_MISMATCH_ROUND:${round}:from=${f.inputKey ?? ""}:to=${t.inputKey ?? ""}`;
+          droppedRounds.push({ trialIndex: round, reason: msg });
+          invalidReasons.push(msg);
+          continue;
+        }
+        if (
+          typeof f.iterations === "number" &&
+          typeof t.iterations === "number" &&
+          f.iterations !== t.iterations
+        ) {
+          const msg = `ITERATIONS_MISMATCH_ROUND:${round}:from=${f.iterations}:to=${t.iterations}`;
+          droppedRounds.push({ trialIndex: round, reason: msg });
+          invalidReasons.push(msg);
           continue;
         }
         if (!isTrialComparisonEligible(f) || !isTrialComparisonEligible(t)) {
@@ -589,45 +770,61 @@ export function computePairedEffectDecomposition(
             deltas.push(b - a);
           }
         }
+        const excludedPairCount = validPairs.length - deltas.length;
+        const sufficient = deltas.length >= minRequiredPairs;
         return {
           denominator,
           validPairCount: deltas.length,
-          medianDelta: medianNullable(deltas),
-          iqrDelta: iqrNullable(deltas),
+          excludedPairCount,
+          totalEligiblePairs: validPairs.length,
+          verdict: sufficient ? "VALID" : "INVALID",
+          invalidReason: sufficient
+            ? null
+            : `INSUFFICIENT_METRIC_PAIRS:${denominator}:actual=${deltas.length}:required=${minRequiredPairs}`,
+          medianDelta: sufficient ? medianNullable(deltas) : null,
+          iqrDelta: sufficient ? iqrNullable(deltas) : null,
         };
       };
 
-      const pairedTotalCompletedBytes = pairedMetric(
-        "total_completed_bytes",
-        (t) => getTrialTransferBreakdown(t).completedBodyBytes,
-      );
-      const pairedOtherAssetsExclPulmuBytes = pairedMetric(
-        "other_assets_excl_pulmu_bytes",
-        (t) => getTrialTransferBreakdown(t).otherAssetsCompletedBytes,
-      );
-      const pairedAsyncPulmuBytes = pairedMetric(
-        "async_pulmu_bytes",
-        (t) => getTrialTransferBreakdown(t).asyncPulmuCompletedBytes,
-      );
-      const pairedControlBytes = pairedMetric(
-        "control_bytes",
-        (t) => getTrialTransferBreakdown(t).controlCompletedBytes,
-      );
+      const pairedTotalCompletedBytes = pairedMetric("total_completed_bytes", (t) => {
+        const b = getTrialTransferBreakdown(t);
+        return b.transferLogPresent && b.classificationInvariantOk ? b.completedBodyBytes : null;
+      });
+      const pairedOtherAssetsExclPulmuBytes = pairedMetric("other_assets_excl_pulmu_bytes", (t) => {
+        const b = getTrialTransferBreakdown(t);
+        return b.transferLogPresent && b.classificationInvariantOk ? b.otherAssetsCompletedBytes : null;
+      });
+      const pairedAsyncPulmuBytes = pairedMetric("async_pulmu_bytes", (t) => {
+        const b = getTrialTransferBreakdown(t);
+        return b.transferLogPresent && b.classificationInvariantOk ? b.asyncPulmuCompletedBytes : null;
+      });
+      const pairedControlBytes = pairedMetric("control_bytes", (t) => {
+        const b = getTrialTransferBreakdown(t);
+        return b.transferLogPresent && b.classificationInvariantOk ? b.controlCompletedBytes : null;
+      });
       const pairedGuestDurationMs = pairedMetric("guest_duration_ms", (t) => t.guestDurationMs);
       const pairedWallClockMs = pairedMetric("wall_clock_ms", (t) => t.totalWallClockMs);
       const pairedFirstResponseMs = pairedMetric("first_response_ms", (t) => t.firstResponseMs);
       const pairedDeliveryPrepMs = pairedMetric("delivery_prep_ms", (t) => t.deliveryPrepMs);
 
-      const invalidReasons: string[] = [];
       if (validPairs.length < minRequiredPairs) {
         invalidReasons.push(
           `INSUFFICIENT_VALID_PAIRS:actual=${validPairs.length}:required=${minRequiredPairs}`,
         );
       }
-      if (pairedGuestDurationMs.validPairCount < minRequiredPairs) {
-        invalidReasons.push(
-          `INSUFFICIENT_GUEST_DURATION_PAIRS:actual=${pairedGuestDurationMs.validPairCount}:required=${minRequiredPairs}`,
-        );
+      const requiredMetricResults: PairedMetricDelta[] = [
+        pairedTotalCompletedBytes,
+        pairedOtherAssetsExclPulmuBytes,
+        pairedAsyncPulmuBytes,
+        pairedControlBytes,
+        pairedGuestDurationMs,
+        pairedWallClockMs,
+        pairedFirstResponseMs,
+      ];
+      for (const m of requiredMetricResults) {
+        if (m.verdict !== "VALID" && m.invalidReason) {
+          invalidReasons.push(m.invalidReason);
+        }
       }
 
       // Compute URL-level diffs across valid pairs
@@ -671,7 +868,9 @@ export function computePairedEffectDecomposition(
         "legacy_fixed_asset_finished_bytes",
         (t) => {
           const b = getTrialTransferBreakdown(t);
-          return b.completedBodyBytes - b.controlCompletedBytes;
+          return b.transferLogPresent && b.classificationInvariantOk
+            ? b.completedBodyBytes - b.controlCompletedBytes
+            : null;
         },
       );
 
@@ -681,6 +880,9 @@ export function computePairedEffectDecomposition(
         cacheState,
         effectKind: spec.effectKind,
         minRequiredPairs,
+        requiredMetrics: [...REQUIRED_COMPARISON_METRICS],
+        totalTrialCountFrom: fromGroup.length,
+        totalTrialCountTo: toGroup.length,
         validPairCount: validPairs.length,
         droppedPairCount: droppedRounds.length,
         droppedRounds,
@@ -719,9 +921,12 @@ export interface ReaggregatedEvalReport {
   reaggregatedAt: string;
   sourceSchemaVersion: number | null;
   sourceTimestamp: string | null;
+  legacyObservationCompatibility: "CURRENT" | "LEGACY_UNOBSERVED_NONTRAP";
   totalTrials: number;
   eligibleTrialCount: number;
   excludedTrialCount: number;
+  hasDuplicateTrialKeys: boolean;
+  duplicateTrialKeys: string[];
   allTransferInvariantsOk: boolean;
   transferInvariantFailures: Array<{ trialId: string; breakdown: ExclusiveTransferBreakdown }>;
   summary: Record<string, ConditionSummaryStatsV4>;
@@ -745,10 +950,18 @@ export function reaggregateEvalReport(
     throw new Error("Invalid report JSON: missing trials array");
   }
 
+  const seenKeys = new Map<string, number>();
+  const duplicateTrialKeys: string[] = [];
   const transferInvariantFailures: Array<{ trialId: string; breakdown: ExclusiveTransferBreakdown }> = [];
   for (const t of obj.trials) {
+    const key = `${t.condition}:${t.cacheState}:${t.branch ?? "a"}:${t.inputKey ?? ""}:${t.trialIndex}`;
+    const count = (seenKeys.get(key) ?? 0) + 1;
+    seenKeys.set(key, count);
+    if (count === 2) {
+      duplicateTrialKeys.push(key);
+    }
     const b = getTrialTransferBreakdown(t);
-    if (!b.classificationInvariantOk) {
+    if (!b.classificationInvariantOk || b.transferLogPresent === false) {
       transferInvariantFailures.push({ trialId: t.trialId, breakdown: b });
     }
   }
@@ -761,13 +974,22 @@ export function reaggregateEvalReport(
     minPairs,
   );
 
+  const sourceSchemaVersion = typeof obj.schemaVersion === "number" ? obj.schemaVersion : null;
+  const legacyObservationCompatibility =
+    sourceSchemaVersion !== null && sourceSchemaVersion >= 5
+      ? "CURRENT"
+      : "LEGACY_UNOBSERVED_NONTRAP";
+
   return {
     reaggregatedAt: new Date().toISOString(),
-    sourceSchemaVersion: typeof obj.schemaVersion === "number" ? obj.schemaVersion : null,
+    sourceSchemaVersion,
     sourceTimestamp: typeof obj.timestamp === "string" ? obj.timestamp : null,
+    legacyObservationCompatibility,
     totalTrials: obj.trials.length,
     eligibleTrialCount: obj.trials.length - excludedTrials.length,
     excludedTrialCount: excludedTrials.length,
+    hasDuplicateTrialKeys: duplicateTrialKeys.length > 0,
+    duplicateTrialKeys,
     allTransferInvariantsOk: transferInvariantFailures.length === 0,
     transferInvariantFailures,
     summary,

@@ -1488,10 +1488,126 @@ test("Round 5 PR A: CLI reaggregate re-computes paired stats from legacy schemaV
     assert.equal(code, 0);
     const reagg = reaggregateEvalReport(legacyReport, { minRequiredPairs: 1 });
     assert.equal(reagg.sourceSchemaVersion, 3);
+    assert.equal(reagg.legacyObservationCompatibility, "LEGACY_UNOBSERVED_NONTRAP");
+    assert.equal(reagg.hasDuplicateTrialKeys, false);
     assert.equal(reagg.allTransferInvariantsOk, true);
     assert.equal(reagg.pairedEffectDecomposition[0]!.comparisonVerdict, "VALID");
     assert.equal(reagg.pairedEffectDecomposition[0]!.pairedGuestDurationMs.medianDelta, -5);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("Round 6 Section 4: rejects duplicate rounds, enforces per-metric validity, and distinguishes missing delivery logs from real warm 0B", () => {
+  // 1. Duplicate (condition, cacheState, trialIndex) MUST be rejected before Map overwrite
+  const dupTrials: TrialStatsInput[] = [
+    makeSyntheticTrial({ trialId: "a_1a", condition: "A_upstream_execute_standard", trialIndex: 1, guestDurationMs: 200 }),
+    makeSyntheticTrial({ trialId: "a_1b", condition: "A_upstream_execute_standard", trialIndex: 1, guestDurationMs: 250 }),
+    makeSyntheticTrial({ trialId: "b_1", condition: "B_winecute_delivery", trialIndex: 1, guestDurationMs: 190 }),
+  ];
+  const dupPairs = computePairedEffectDecomposition(dupTrials, undefined, 1);
+  const dupAb = dupPairs.find(
+    (p) => p.fromCondition === "A_upstream_execute_standard" && p.toCondition === "B_winecute_delivery",
+  )!;
+  assert.equal(dupAb.comparisonVerdict, "INVALID");
+  assert.equal(dupAb.validPairCount, 0);
+  assert.ok(dupAb.invalidReasons.some((r) => r.startsWith("DUPLICATE_FROM_ROUND")));
+  const dupReagg = reaggregateEvalReport({ schemaVersion: 4, trials: dupTrials }, { minRequiredPairs: 1 });
+  assert.equal(dupReagg.hasDuplicateTrialKeys, true);
+  assert.equal(dupReagg.duplicateTrialKeys.length, 1);
+  assert.equal(dupReagg.legacyObservationCompatibility, "LEGACY_UNOBSERVED_NONTRAP");
+
+  // 2. Mixed branches in same pair MUST be rejected
+  const mixedBranchTrials: TrialStatsInput[] = [
+    makeSyntheticTrial({ trialId: "a_1", condition: "A_upstream_execute_standard", branch: "a", trialIndex: 1 }),
+    makeSyntheticTrial({ trialId: "b_1", condition: "B_winecute_delivery", branch: "b", trialIndex: 1 }),
+  ];
+  const mixedPairs = computePairedEffectDecomposition(mixedBranchTrials, undefined, 1);
+  assert.equal(mixedPairs[0]!.comparisonVerdict, "INVALID");
+  assert.ok(mixedPairs[0]!.invalidReasons.some((r) => r.startsWith("MIXED_BRANCHES_IN_PAIR")));
+
+  // 3. Per-metric validity: one-sided missing firstResponseMs or non-finite totalWallClockMs marks that metric & overall comparison INVALID
+  const metricMissingTrials: TrialStatsInput[] = [
+    makeSyntheticTrial({ trialId: "a_1", condition: "A_upstream_execute_standard", trialIndex: 1, firstResponseMs: 50, totalWallClockMs: 500 }),
+    makeSyntheticTrial({ trialId: "b_1", condition: "B_winecute_delivery", trialIndex: 1, firstResponseMs: null, totalWallClockMs: Number.NaN }),
+  ];
+  const metricPairs = computePairedEffectDecomposition(metricMissingTrials, undefined, 1);
+  const mAb = metricPairs[0]!;
+  assert.equal(mAb.comparisonVerdict, "INVALID");
+  assert.equal(mAb.pairedGuestDurationMs.verdict, "VALID");
+  assert.equal(mAb.pairedFirstResponseMs.verdict, "INVALID");
+  assert.equal(mAb.pairedFirstResponseMs.medianDelta, null);
+  assert.equal(mAb.pairedWallClockMs.verdict, "INVALID");
+  assert.equal(mAb.pairedWallClockMs.medianDelta, null);
+  assert.ok(mAb.invalidReasons.some((r) => r.includes("first_response_ms")));
+  assert.ok(mAb.invalidReasons.some((r) => r.includes("wall_clock_ms")));
+
+  // 4. Missing delivery log (cold 0 records / 0 bytes) MUST NOT be treated as 0B -> INVALID transfer metrics
+  const missingLogTrials: TrialStatsInput[] = [
+    makeSyntheticTrial({
+      trialId: "a_1",
+      condition: "A_upstream_execute_standard",
+      cacheState: "cold",
+      trialIndex: 1,
+      serverTransfer: {
+        finishedBodyBytes: 0,
+        variableControlBytes: 0,
+        fixedAssetFinishedBytes: 0,
+        records: [],
+      },
+      browserTransfer: { encodedBytesWithHeaders: 0, cachedRequests: 0 },
+    }),
+    makeSyntheticTrial({
+      trialId: "b_1",
+      condition: "B_winecute_delivery",
+      cacheState: "cold",
+      trialIndex: 1,
+    }),
+  ];
+  const missingLogPairs = computePairedEffectDecomposition(missingLogTrials, undefined, 1);
+  assert.equal(missingLogPairs[0]!.comparisonVerdict, "INVALID");
+  assert.equal(missingLogPairs[0]!.pairedTotalCompletedBytes.verdict, "INVALID");
+  assert.equal(missingLogPairs[0]!.pairedTotalCompletedBytes.medianDelta, null);
+
+  // 5. Real warm 0-byte run (warm + records: [] + cachedRequests > 0) IS valid with 0B delta
+  const warmZeroTrials: TrialStatsInput[] = [
+    makeSyntheticTrial({
+      trialId: "a_w1",
+      condition: "A_upstream_execute_standard",
+      cacheState: "warm",
+      trialIndex: 1,
+      serverTransfer: {
+        finishedBodyBytes: 0,
+        variableControlBytes: 0,
+        fixedAssetFinishedBytes: 0,
+        completedBodyBytes: 0,
+        controlCompletedBytes: 0,
+        asyncPulmuCompletedBytes: 0,
+        otherAssetsCompletedBytes: 0,
+        records: [],
+      },
+      browserTransfer: { encodedBytesWithHeaders: 0, cachedRequests: 42 },
+    }),
+    makeSyntheticTrial({
+      trialId: "b_w1",
+      condition: "B_winecute_delivery",
+      cacheState: "warm",
+      trialIndex: 1,
+      serverTransfer: {
+        finishedBodyBytes: 0,
+        variableControlBytes: 0,
+        fixedAssetFinishedBytes: 0,
+        completedBodyBytes: 0,
+        controlCompletedBytes: 0,
+        asyncPulmuCompletedBytes: 0,
+        otherAssetsCompletedBytes: 0,
+        records: [],
+      },
+      browserTransfer: { encodedBytesWithHeaders: 0, cachedRequests: 12 },
+    }),
+  ];
+  const warmZeroPairs = computePairedEffectDecomposition(warmZeroTrials, undefined, 1);
+  assert.equal(warmZeroPairs[0]!.comparisonVerdict, "VALID");
+  assert.equal(warmZeroPairs[0]!.pairedTotalCompletedBytes.verdict, "VALID");
+  assert.equal(warmZeroPairs[0]!.pairedTotalCompletedBytes.medianDelta, 0);
 });
