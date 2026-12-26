@@ -135,6 +135,52 @@ export interface NegativeTestJudgment {
   hookBound?: boolean;
 }
 
+export type PerfVerdict = "VALID" | "INVALID";
+
+export interface PerfValidityInput {
+  trialOk: boolean;
+  warmupOk: boolean;
+  firstResponseMs: number | null;
+  guestDurationMs: number | null;
+  abortedRequiredCount: number;
+  crossTrialBleedCount: number;
+  reconciledWithServer: boolean;
+  unexplainedDeltaUrls: string[];
+}
+
+export interface PerfValidityResult {
+  perfVerdict: PerfVerdict;
+  reasons: string[];
+}
+
+export function judgePerformanceValidity(input: PerfValidityInput): PerfValidityResult {
+  const reasons: string[] = [];
+  if (!input.trialOk) reasons.push("FUNCTIONAL_TRIAL_FAILED");
+  if (!input.warmupOk) reasons.push("WARMUP_FAILED");
+  if (input.firstResponseMs === null || !Number.isFinite(input.firstResponseMs)) {
+    reasons.push("MISSING_FIRST_RESPONSE_MS");
+  }
+  if (input.guestDurationMs === null || !Number.isFinite(input.guestDurationMs)) {
+    reasons.push("MISSING_GUEST_DURATION_MS");
+  }
+  if (input.abortedRequiredCount > 0) {
+    reasons.push(`ABORTED_REQUIRED_REQUESTS:${input.abortedRequiredCount}`);
+  }
+  if (input.crossTrialBleedCount > 0) {
+    reasons.push(`CROSS_TRIAL_BLEED:${input.crossTrialBleedCount}`);
+  }
+  if (!input.reconciledWithServer) {
+    reasons.push("CDP_SERVER_RECONCILIATION_FAILED");
+  }
+  if (input.unexplainedDeltaUrls.length > 0) {
+    reasons.push(`UNEXPLAINED_TRANSFER_DELTA:${input.unexplainedDeltaUrls.join(",")}`);
+  }
+  return {
+    perfVerdict: reasons.length === 0 ? "VALID" : "INVALID",
+    reasons,
+  };
+}
+
 export interface ScheduleCheckInput {
   expectedTrialKeys: string[];
   actualTrialKeys: string[];
