@@ -254,6 +254,10 @@ export interface DiagnosticsSweepPointInput {
   medianTotalWallClockMs: number | null;
   guestLoopOverZeroMs: number | null;
   nsPerCall: number | null;
+  validPairCount?: number;
+  rejectedPairCount?: number;
+  medianPairedGuestLoopDeltaMs?: number | null;
+  medianPairedNsPerIteration?: number | null;
   subTrialIds: string[];
   subTrialFailures: string[];
 }
@@ -265,6 +269,13 @@ export interface DiagnosticsCheckInput {
   expectedTrialsPerPoint: number;
   warmups: Array<{ key: string; ok: boolean; error: string | null }>;
   points: DiagnosticsSweepPointInput[];
+  sameNConditionComparisons?: Array<{
+    fromCondition: string;
+    toCondition: string;
+    iterations: number;
+    verdict: "VALID" | "INVALID";
+    invalidReasons: string[];
+  }>;
 }
 
 export interface DiagnosticsCheckResult {
@@ -326,6 +337,35 @@ export function judgeDiagnostics(input: DiagnosticsCheckInput): DiagnosticsCheck
     }
     if (pt.iterations > 0 && (pt.nsPerCall === null || !Number.isFinite(pt.nsPerCall))) {
       reasons.push(`DIAG_NON_FINITE_NS_PER_CALL:${pKey}`);
+    }
+    if (pt.validPairCount !== undefined && pt.validPairCount !== input.expectedTrialsPerPoint) {
+      reasons.push(
+        `DIAG_VALID_PAIR_COUNT_MISMATCH:${pKey}:expected=${input.expectedTrialsPerPoint}:actual=${pt.validPairCount}`,
+      );
+    }
+    if (pt.rejectedPairCount !== undefined && pt.rejectedPairCount > 0) {
+      reasons.push(`DIAG_REJECTED_PAIRS:${pKey}:count=${pt.rejectedPairCount}`);
+    }
+    if (
+      pt.medianPairedGuestLoopDeltaMs !== undefined &&
+      (pt.medianPairedGuestLoopDeltaMs === null || !Number.isFinite(pt.medianPairedGuestLoopDeltaMs))
+    ) {
+      reasons.push(`DIAG_NON_FINITE_PAIRED_LOOP_DELTA:${pKey}`);
+    }
+    if (
+      pt.iterations > 0 &&
+      pt.medianPairedNsPerIteration !== undefined &&
+      (pt.medianPairedNsPerIteration === null || !Number.isFinite(pt.medianPairedNsPerIteration))
+    ) {
+      reasons.push(`DIAG_NON_FINITE_PAIRED_NS_PER_ITER:${pKey}`);
+    }
+  }
+
+  for (const cmp of input.sameNConditionComparisons ?? []) {
+    if (cmp.verdict !== "VALID") {
+      reasons.push(
+        `DIAG_SAME_N_COMPARISON_INVALID:${cmp.fromCondition}->${cmp.toCondition}:N${cmp.iterations}:${cmp.invalidReasons.join(",")}`,
+      );
     }
   }
 

@@ -28,14 +28,17 @@ import {
 } from "../src/browser/eval-judge.ts";
 import type { ReferenceOracle } from "../src/browser/eval-judge.ts";
 import {
+  buildBalancedSweepSchedule,
   classifyTransferUrl,
   computeExclusiveTransferBreakdown,
   computePairedEffectDecomposition,
+  computePairedSweepStats,
+  computeSameNConditionComparisons,
   normalizeTransferPathname,
   reaggregateEvalReport,
   summarizeConditionGroups,
 } from "../src/browser/eval-stats.ts";
-import type { TrialStatsInput } from "../src/browser/eval-stats.ts";
+import type { SweepTrialRecord, TrialStatsInput } from "../src/browser/eval-stats.ts";
 import { main as runCli } from "../src/cli.ts";
 import {
   loadAndValidateCapabilities,
@@ -1764,4 +1767,202 @@ test("Round 6 Section 3: mode-independent INT3 observer, zero coercion of missin
   assert.ok(negMissing.reasons.includes("MISSING_ENTRY_BYTE_BEFORE"));
   assert.ok(negMissing.reasons.includes("MISSING_ENTRY_BYTE_AFTER_BIND"));
   assert.ok(negMissing.reasons.includes("MISSING_ENTRY_BYTE_AFTER_RUN"));
+});
+
+test("Round 7 PR A: balanced N-sweep schedule, per-round paired deltas (no negative clamping), same-N comparisons, and legacy schema compatibility", () => {
+  const conds = [
+    "A_upstream_execute_standard",
+    "C_upstream_execute_plus_win32_mbt",
+    "E_upstream_execute_plus_win32_mbt_direct",
+    "G_upstream_execute_plus_win32_mbt_nontrap",
+  ];
+  const iters = [0, 1000, 10000, 100000, 500000];
+
+  // 1. Balanced schedule is deterministic, covers every (cond, N, round) once, and balances N order (not monotonic ascending)
+  const s1 = buildBalancedSweepSchedule({ conditions: conds, iterations: iters, rounds: 5, rngSeed: 42385 });
+  const s2 = buildBalancedSweepSchedule({ conditions: conds, iterations: iters, rounds: 5, rngSeed: 42385 });
+  assert.deepEqual(s1, s2);
+  assert.equal(s1.length, conds.length * iters.length * 5);
+  const seenKeys = new Set<string>();
+  const firstNPerRound: number[] = [];
+  for (let r = 1; r <= 5; r++) {
+    const rSlots = s1.filter((x) => x.roundIndex === r);
+    firstNPerRound.push(rSlots[0]!.iterations);
+    for (const sl of rSlots) {
+      const k = `${sl.condition}:N${sl.iterations}:r${sl.roundIndex}`;
+      assert.equal(seenKeys.has(k), false, `duplicate slot ${k}`);
+      seenKeys.add(k);
+    }
+  }
+  // N=0 must not be stuck as the first N in every round
+  assert.ok(new Set(firstNPerRound).size >= 3);
+
+  // 2. Paired N-vs-N0 deltas preserve negative deltas (never clamped to 0) and reject missing/duplicate/mismatched/non-finite pairs
+  const mkSweep = (overrides: Partial<SweepTrialRecord>): SweepTrialRecord => ({
+    trialId: "diag_test",
+    executionOrder: 1,
+    roundIndex: 1,
+    condition: "A_upstream_execute_standard",
+    executeVariant: "patched_hook_disabled",
+    fixtureId: "probe_muldiv",
+    inputKey: "42:1000:a",
+    seed: 42,
+    iterations: 1000,
+    branch: "a",
+    cacheState: "warm",
+    profileDirId: "diag-sweep-A",
+    pulmuConfig: "default",
+    ok: true,
+    perfVerdict: "VALID",
+    judgmentReasons: [],
+    perfInvalidReasons: [],
+    deliveryPrepMs: 5,
+    firstResponseMs: 30,
+    guestDurationMs: 100,
+    totalWallClockMs: 250,
+    fixtureMulDivCalls: 0,
+    expectedMulDivCalls: 0,
+    expectedGuestMulDivCalls: 1010,
+    ...overrides,
+  });
+
+  const sweepTrials: SweepTrialRecord[] = [
+    // Round 1: N=1000 is FASTER than N=0 (negative delta = -4 ms MUST be preserved, NOT clamped to 0)
+    mkSweep({ trialId: "a_n0_r1", roundIndex: 1, iterations: 0, inputKey: "42:0:a", guestDurationMs: 104, totalWallClockMs: 254 }),
+    mkSweep({ trialId: "a_n1k_r1", roundIndex: 1, iterations: 1000, inputKey: "42:1000:a", guestDurationMs: 100, totalWallClockMs: 250 }),
+    // Round 2: normal positive delta (+6 ms)
+    mkSweep({ trialId: "a_n0_r2", roundIndex: 2, iterations: 0, inputKey: "42:0:a", guestDurationMs: 100, totalWallClockMs: 250 }),
+    mkSweep({ trialId: "a_n1k_r2", roundIndex: 2, iterations: 1000, inputKey: "42:1000:a", guestDurationMs: 106, totalWallClockMs: 256 }),
+    // Round 3: fixture mismatch (MUST be rejected)
+    mkSweep({ trialId: "a_n0_r3", roundIndex: 3, iterations: 0, inputKey: "42:0:a", fixtureId: "probe_muldiv", guestDurationMs: 100 }),
+    mkSweep({ trialId: "a_n1k_r3", roundIndex: 3, iterations: 1000, inputKey: "42:1000:a", fixtureId: "other_fixture", guestDurationMs: 110 }),
+    // Round 4: non-finite guestDurationMs (MUST be rejected)
+    mkSweep({ trialId: "a_n0_r4", roundIndex: 4, iterations: 0, inputKey: "42:0:a", guestDurationMs: 100 }),
+    mkSweep({ trialId: "a_n1k_r4", roundIndex: 4, iterations: 1000, inputKey: "42:1000:a", guestDurationMs: Number.NaN }),
+    // Round 5: duplicate N=1000 entry (MUST be rejected)
+    mkSweep({ trialId: "a_n0_r5", roundIndex: 5, iterations: 0, inputKey: "42:0:a", guestDurationMs: 100 }),
+    mkSweep({ trialId: "a_n1k_r5a", roundIndex: 5, iterations: 1000, inputKey: "42:1000:a", guestDurationMs: 105 }),
+    mkSweep({ trialId: "a_n1k_r5b", roundIndex: 5, iterations: 1000, inputKey: "42:1000:a", guestDurationMs: 107 }),
+    // Condition G for rounds 1..2 at N=1000 (same-N comparison A->G)
+    mkSweep({
+      trialId: "g_n0_r1",
+      roundIndex: 1,
+      condition: "G_upstream_execute_plus_win32_mbt_nontrap",
+      executeVariant: "patched_hook_nontrap",
+      profileDirId: "diag-sweep-G",
+      iterations: 0,
+      inputKey: "42:0:a",
+      guestDurationMs: 102,
+      totalWallClockMs: 248,
+    }),
+    mkSweep({
+      trialId: "g_n1k_r1",
+      roundIndex: 1,
+      condition: "G_upstream_execute_plus_win32_mbt_nontrap",
+      executeVariant: "patched_hook_nontrap",
+      profileDirId: "diag-sweep-G",
+      iterations: 1000,
+      inputKey: "42:1000:a",
+      guestDurationMs: 92,
+      totalWallClockMs: 240,
+    }),
+    mkSweep({
+      trialId: "g_n0_r2",
+      roundIndex: 2,
+      condition: "G_upstream_execute_plus_win32_mbt_nontrap",
+      executeVariant: "patched_hook_nontrap",
+      profileDirId: "diag-sweep-G",
+      iterations: 0,
+      inputKey: "42:0:a",
+      guestDurationMs: 98,
+      totalWallClockMs: 246,
+    }),
+    mkSweep({
+      trialId: "g_n1k_r2",
+      roundIndex: 2,
+      condition: "G_upstream_execute_plus_win32_mbt_nontrap",
+      executeVariant: "patched_hook_nontrap",
+      profileDirId: "diag-sweep-G",
+      iterations: 1000,
+      inputKey: "42:1000:a",
+      guestDurationMs: 96,
+      totalWallClockMs: 244,
+    }),
+  ];
+
+  const pairedPts = computePairedSweepStats(sweepTrials, ["A_upstream_execute_standard"], [0, 1000]);
+  const a1k = pairedPts.find((p) => p.iterations === 1000)!;
+  assert.equal(a1k.validPairCount, 2);
+  assert.equal(a1k.rejectedPairCount, 3);
+  assert.equal(a1k.negativeGuestDeltaCount, 1);
+  assert.equal(a1k.positiveGuestDeltaCount, 1);
+  // Median of [-4, +6] = +1 ms (proves -4 was NOT clamped to 0, which would have yielded +3 ms)
+  assert.equal(a1k.medianPairedGuestLoopDeltaMs, 1);
+  assert.equal(a1k.medianPairedNsPerIteration, 1000);
+  assert.ok(a1k.rejectedReasons.some((r) => r.startsWith("FIXTURE_MISMATCH")));
+  assert.ok(a1k.rejectedReasons.some((r) => r.startsWith("NON_FINITE_METRIC")));
+  assert.ok(a1k.rejectedReasons.some((r) => r.startsWith("DUPLICATE_SWEEP_ROUND")));
+
+  // 3. Same-N cross-condition comparison (A -> G at N=1000, rounds 1..2: deltas -8 and -10 => median -9)
+  const sameN = computeSameNConditionComparisons(
+    sweepTrials.filter((t) => t.roundIndex <= 2),
+    [1000],
+    undefined,
+    2,
+  );
+  const ag1k = sameN.find(
+    (c) =>
+      c.fromCondition === "A_upstream_execute_standard" &&
+      c.toCondition === "G_upstream_execute_plus_win32_mbt_nontrap" &&
+      c.iterations === 1000,
+  )!;
+  assert.equal(ag1k.verdict, "VALID");
+  assert.equal(ag1k.validPairCount, 2);
+  assert.equal(ag1k.guestImprovedCount, 2);
+  assert.equal(ag1k.medianGuestDeltaMs, -9);
+  assert.equal(ag1k.medianWallDeltaMs, -11);
+
+  // 4. Legacy schemaVersion 5 report without sweepTrials MUST be labeled LEGACY_MEDIAN_DIFF_ESTIMATE without fabricating paired deltas
+  const legacyV5 = {
+    schemaVersion: 5,
+    timestamp: "2026-12-26T00:00:00Z",
+    trials: [
+      makeSyntheticTrial({ trialId: "a1", condition: "A_upstream_execute_standard", trialIndex: 1 }),
+      makeSyntheticTrial({ trialId: "b1", condition: "B_winecute_delivery", trialIndex: 1 }),
+    ],
+    diagnostics: {
+      iterationSweep: [
+        {
+          condition: "A_upstream_execute_standard",
+          iterations: 500000,
+          medianGuestDurationMs: 250,
+          guestLoopOverZeroMs: 110,
+          nsPerCall: 220,
+        },
+      ],
+    },
+  };
+  const reaggV5 = reaggregateEvalReport(legacyV5, { minRequiredPairs: 1 });
+  assert.equal(reaggV5.sweepPairingCompatibility, "LEGACY_MEDIAN_DIFF_ESTIMATE");
+  assert.equal(reaggV5.diagnosticsSweepReaggregation?.pairedSweepPoints, null);
+  assert.equal(reaggV5.diagnosticsSweepReaggregation?.sameNConditionComparisons, null);
+  assert.equal(reaggV5.diagnosticsSweepReaggregation?.legacyUnpairedEstimatePoints?.length, 1);
+
+  // 5. Current schemaVersion 6 report with sweepTrials re-computes paired stats cleanly
+  const currentV6 = {
+    schemaVersion: 6,
+    timestamp: "2026-12-26T01:00:00Z",
+    trials: legacyV5.trials,
+    diagnostics: {
+      sweepMetadata: {
+        conditions: ["A_upstream_execute_standard", "G_upstream_execute_plus_win32_mbt_nontrap"],
+        iterations: [0, 1000],
+      },
+      sweepTrials: sweepTrials.filter((t) => t.roundIndex <= 2),
+    },
+  };
+  const reaggV6 = reaggregateEvalReport(currentV6, { minRequiredPairs: 2 });
+  assert.equal(reaggV6.sweepPairingCompatibility, "CURRENT_PAIRED_V6");
+  assert.ok(Array.isArray(reaggV6.diagnosticsSweepReaggregation?.pairedSweepPoints));
+  assert.ok(Array.isArray(reaggV6.diagnosticsSweepReaggregation?.sameNConditionComparisons));
 });
