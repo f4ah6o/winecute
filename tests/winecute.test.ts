@@ -16,6 +16,7 @@ import { buildTestOnlyFaultDeltaMulDivWasm } from "../src/browser/chromium-runne
 import {
   judgeNegativeTest,
   judgeNormalTrial,
+  judgePerformanceValidity,
   judgePlannedSchedule,
   parseAndValidateProbeOutput,
 } from "../src/browser/eval-judge.ts";
@@ -933,4 +934,119 @@ test("Section 5 Win32 Wasm replacement judge rules and test-only fault-delta Was
     hookBound: true,
   });
   assert.equal(faultClean.passed, true);
+});
+
+test("Round 4 PR A: delivery-server separates planned/finished/aborted bytes, isolates trial boundaries, and tracks duplicates", async () => {
+  const http = await import("node:http");
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "winecute-r4a-"));
+  try {
+    const execOut = path.join(tmp, "execute-out");
+    const assetsDir = path.join(execOut, "assets");
+    mkdirSync(assetsDir, { recursive: true });
+    writeFileSync(path.join(execOut, "process-group.js"), "export function runProcessGroup() {}");
+    writeFileSync(path.join(assetsDir, "kernelbase.dll"), "KERNELBASE_PAYLOAD_0123456789");
+    writeFileSync(path.join(assetsDir, "process.wasm"), "WASM");
+    const pePath = path.join(tmp, "probe.exe");
+    const helperPath = path.join(tmp, "probe_helper.dll");
+    writeFileSync(pePath, buildSyntheticPe64());
+    writeFileSync(helperPath, "HELPER");
+
+    const server = await startDeliveryServer({
+      mode: "full",
+      executeOutDir: execOut,
+      probeExePath: pePath,
+      probeHelperDllPath: helperPath,
+      trialInput: { trialId: "trial_1", seed: 42, iterations: 100, branch: "a" },
+      testDelayMsByUrl: { "/assets/kernelbase.dll": 120 },
+    });
+
+    try {
+      // 1. Delayed response: plannedBodyBytes recorded immediately, finishedBodyBytes becomes non-zero only after finish
+      const delayedPromise = fetch(`${server.baseUrl}/assets/kernelbase.dll`);
+      await new Promise((r) => setTimeout(r, 30));
+      const midSummary = server.summarizeTransfer("trial_1");
+      assert.equal(midSummary.inFlightCount, 1);
+      assert.equal(midSummary.plannedBodyBytes, 29);
+      assert.equal(midSummary.finishedBodyBytes, 0);
+
+      // 2. Trial boundary isolation: switching to trial_2 + reset while trial_1's delayed request is in-flight
+      server.setTrialInput({ trialId: "trial_2", seed: 42, iterations: 100, branch: "a" });
+      server.resetTransferLog();
+      const delayedRes = await delayedPromise;
+      assert.equal(delayedRes.status, 200);
+      assert.equal(delayedRes.headers.get("x-winecute-trial-id"), "trial_1");
+      await delayedRes.arrayBuffer();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const t1Summary = server.summarizeTransfer("trial_1");
+      assert.equal(t1Summary.finishedBodyBytes, 29);
+      assert.equal(t1Summary.inFlightCount, 0);
+
+      // trial_2 must have ZERO bleed from trial_1's late-finishing request
+      const t2Before = server.summarizeTransfer("trial_2");
+      assert.equal(t2Before.requests, 0);
+      assert.equal(t2Before.finishedBodyBytes, 0);
+      assert.equal(t2Before.crossTrialBleedCount, 0);
+
+      // 3. Duplicate requests in trial_2 are counted separately with distinct requestSeq
+      await (await fetch(`${server.baseUrl}/probe_helper.dll`)).arrayBuffer();
+      await (await fetch(`${server.baseUrl}/probe_helper.dll`)).arrayBuffer();
+      await new Promise((r) => setTimeout(r, 20));
+      const t2Dup = server.summarizeTransfer("trial_2");
+      assert.equal(t2Dup.okCount, 2);
+      assert.equal(t2Dup.finishedBodyBytes, 12);
+      assert.notEqual(t2Dup.records[0]!.requestSeq, t2Dup.records[1]!.requestSeq);
+
+      // 4. Client abort before finish is tracked as abortedBodyBytes, NOT finishedBodyBytes
+      server.setTrialInput({ trialId: "trial_abort", seed: 42, iterations: 100, branch: "a" });
+      await new Promise<void>((resolve) => {
+        const req = http.get(`${server.baseUrl}/assets/kernelbase.dll`, () => {});
+        req.on("error", () => {});
+        setTimeout(() => {
+          req.destroy();
+          setTimeout(resolve, 60);
+        }, 25);
+      });
+      const abortSum = server.summarizeTransfer("trial_abort");
+      assert.equal(abortSum.abortedCount, 1);
+      assert.equal(abortSum.abortedBodyBytes, 29);
+      assert.equal(abortSum.finishedBodyBytes, 0);
+    } finally {
+      await server.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Round 4 PR A: judgePerformanceValidity separates functional PASS from INVALID performance verdicts", () => {
+  const valid = judgePerformanceValidity({
+    trialOk: true,
+    warmupOk: true,
+    firstResponseMs: 100,
+    guestDurationMs: 250,
+    abortedRequiredCount: 0,
+    crossTrialBleedCount: 0,
+    reconciledWithServer: true,
+    unexplainedDeltaUrls: [],
+  });
+  assert.equal(valid.perfVerdict, "VALID");
+  assert.deepEqual(valid.reasons, []);
+
+  const invalid = judgePerformanceValidity({
+    trialOk: true,
+    warmupOk: false,
+    firstResponseMs: 100,
+    guestDurationMs: 250,
+    abortedRequiredCount: 1,
+    crossTrialBleedCount: 1,
+    reconciledWithServer: false,
+    unexplainedDeltaUrls: ["/assets/mystery.bin"],
+  });
+  assert.equal(invalid.perfVerdict, "INVALID");
+  assert.ok(invalid.reasons.includes("WARMUP_FAILED"));
+  assert.ok(invalid.reasons.some((r) => r.startsWith("ABORTED_REQUIRED_REQUESTS")));
+  assert.ok(invalid.reasons.some((r) => r.startsWith("CROSS_TRIAL_BLEED")));
+  assert.ok(invalid.reasons.includes("CDP_SERVER_RECONCILIATION_FAILED"));
+  assert.ok(invalid.reasons.some((r) => r.startsWith("UNEXPLAINED_TRANSFER_DELTA")));
 });

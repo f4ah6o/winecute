@@ -235,6 +235,7 @@ export async function main(args: string[]): Promise<number> {
 
     case "browser-eval": {
       const executeOutDir = getFlag(args, "--execute-out");
+      const unmodifiedExecuteOutDir = getFlag(args, "--unmodified-execute-out");
       const probeExePath = getFlag(args, "--pe");
       const probeHelperDllPath = getFlag(args, "--helper-dll");
       const probeBranchBDllPath = getFlag(args, "--branch-b-dll");
@@ -255,6 +256,7 @@ export async function main(args: string[]): Promise<number> {
       const skipNegativeTests = hasFlag(args, "--skip-negative-tests");
       const report = await runBrowserEvalSuite({
         executeOutDir,
+        unmodifiedExecuteOutDir,
         probeExePath,
         probeHelperDllPath,
         probeBranchBDllPath,
