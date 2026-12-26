@@ -64,6 +64,29 @@ export interface AssetProvenanceRecord {
   bytes: number;
 }
 
+export class Win32PrelaunchVerifyError extends Error {
+  readonly phase = "prelaunch_verify" as const;
+  readonly errorCode: string;
+  readonly targetUrl: string;
+  readonly expectedSha256: string;
+  readonly actualSha256: string;
+
+  constructor(
+    errorCode: string,
+    targetUrl: string,
+    expectedSha256: string,
+    actualSha256: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "Win32PrelaunchVerifyError";
+    this.errorCode = errorCode;
+    this.targetUrl = targetUrl;
+    this.expectedSha256 = expectedSha256;
+    this.actualSha256 = actualSha256;
+  }
+}
+
 export interface DeliveryServerOptions {
   mode: DeliveryMode;
   executeOutDir: string;
@@ -97,10 +120,14 @@ export interface DeliveryServerOptions {
   corruptWin32Capabilities?: boolean;
   skipStartupVerify?: boolean;
   /**
-   * Optional win32.mbt Wasm artifact path, contract path, and toggle (default OFF).
+   * Optional win32.mbt Wasm artifact path, independent expected SHA-256 from build record,
+   * contract path, and toggle (default OFF).
+   * Test-only overrides must pass `testOnlyExpectedWin32WasmSha256` separately from production lock.
    */
   win32WasmPath?: string;
+  expectedWin32WasmSha256?: string;
   win32WasmBytesOverride?: Buffer;
+  testOnlyExpectedWin32WasmSha256?: string;
   win32CapabilitiesPath?: string;
   enableWin32MbtMulDiv?: boolean;
   /**
@@ -161,7 +188,16 @@ function buildBrowserHtml(): string {
     let firstResponseEpochMs = null;
     let deliveryPrepMs = null;
     let workerErrors = [];
-    let win32MbtStats = { fixtureMulDivCalls: 0, internalMulDivCalls: 0, hookBound: false };
+    let win32MbtStats = {
+      fixtureMulDivCalls: 0,
+      internalMulDivCalls: 0,
+      attempted: 0,
+      handled: 0,
+      committed: 0,
+      failed: 0,
+      delegated: 0,
+      hookBound: false,
+    };
 
     window.addEventListener("error", (ev) => {
       workerErrors.push("window.error:" + String(ev.message || ev.error || "unknown"));
@@ -441,6 +477,11 @@ function buildBrowserHtml(): string {
           win32MbtStats = {
             fixtureMulDivCalls: Number(stats.fixtureMulDivCalls || 0),
             internalMulDivCalls: Number(stats.internalMulDivCalls || 0),
+            attempted: Number(stats.attempted || 0),
+            handled: Number(stats.handled || 0),
+            committed: Number(stats.committed || 0),
+            failed: Number(stats.failed || 0),
+            delegated: Number(stats.delegated || 0),
             hookBound: Boolean(stats.hookBound),
           };
         };
@@ -501,6 +542,7 @@ function buildBrowserHtml(): string {
         muldivWasmCalls: win32MbtStats.fixtureMulDivCalls,
         fixtureMulDivCalls: win32MbtStats.fixtureMulDivCalls,
         internalMulDivCalls: win32MbtStats.internalMulDivCalls,
+        win32MbtStats,
         hookBound: win32MbtStats.hookBound,
       };
       window.__WINECUTE_RESULT__ = result;
@@ -549,6 +591,7 @@ function buildBrowserHtml(): string {
         muldivWasmCalls: win32MbtStats.fixtureMulDivCalls,
         fixtureMulDivCalls: win32MbtStats.fixtureMulDivCalls,
         internalMulDivCalls: win32MbtStats.internalMulDivCalls,
+        win32MbtStats,
         hookBound: win32MbtStats.hookBound,
       };
       window.__WINECUTE_RESULT__ = result;
@@ -582,7 +625,38 @@ export async function startDeliveryServer(
   const probeExeSha256 = sha256Bytes(probeExeBytes);
   const probeHelperSha256 = sha256Bytes(probeHelperBytes);
   const probeBranchBSha256 = probeBranchBBytes ? sha256Bytes(probeBranchBBytes) : undefined;
-  const win32WasmSha256 = win32WasmBytes ? sha256Bytes(win32WasmBytes) : undefined;
+  const actualWin32WasmSha256 = win32WasmBytes ? sha256Bytes(win32WasmBytes) : undefined;
+
+  // Independent pre-launch Wasm SHA-256 verification against build record (rejects same-ABI disk swap)
+  let win32WasmSha256: string | undefined = actualWin32WasmSha256;
+  if (options.enableWin32MbtMulDiv && win32WasmBytes && actualWin32WasmSha256) {
+    if (options.win32WasmBytesOverride) {
+      if (
+        options.testOnlyExpectedWin32WasmSha256 &&
+        actualWin32WasmSha256 !== options.testOnlyExpectedWin32WasmSha256
+      ) {
+        throw new Win32PrelaunchVerifyError(
+          "TEST_WASM_SHA_MISMATCH",
+          "/win32_mbt.wasm",
+          options.testOnlyExpectedWin32WasmSha256,
+          actualWin32WasmSha256,
+          `Test-only Wasm SHA-256 mismatch: expected=${options.testOnlyExpectedWin32WasmSha256} actual=${actualWin32WasmSha256}`,
+        );
+      }
+      win32WasmSha256 = options.testOnlyExpectedWin32WasmSha256 ?? actualWin32WasmSha256;
+    } else if (options.expectedWin32WasmSha256) {
+      if (actualWin32WasmSha256 !== options.expectedWin32WasmSha256) {
+        throw new Win32PrelaunchVerifyError(
+          "WIN32_WASM_BUILD_RECORD_MISMATCH",
+          "/win32_mbt.wasm",
+          options.expectedWin32WasmSha256,
+          actualWin32WasmSha256,
+          `Pre-launch Wasm build-record mismatch: expected=${options.expectedWin32WasmSha256} actual=${actualWin32WasmSha256}`,
+        );
+      }
+      win32WasmSha256 = options.expectedWin32WasmSha256;
+    }
+  }
 
   let currentTrialInput = options.trialInput ?? {
     trialId: "default",

@@ -14,6 +14,7 @@ export interface ReferenceOracle {
 export type FailurePhase =
   | "none"
   | "setup"
+  | "prelaunch_verify"
   | "config_fetch"
   | "manifest_fetch"
   | "manifest_parse"
@@ -97,6 +98,9 @@ export interface NegativeTestExpectation {
   requireDiagnostic404Url?: string;
   expectedExactFixtureMulDivCalls?: number;
   expectedMaxTotalMulDivCalls?: number;
+  expectedExactCommitted?: number;
+  expectedExactDelegated?: number;
+  expectedExactChecksum?: string;
   requireHookBound?: boolean;
   requireNormalTrialReasonPrefix?: string;
 }
@@ -117,6 +121,12 @@ export interface NegativeTestObservation {
   branchBSucceededOnNormal?: boolean;
   fixtureMulDivCalls?: number;
   internalMulDivCalls?: number;
+  attemptedMulDivCalls?: number;
+  handledMulDivCalls?: number;
+  committedMulDivCalls?: number;
+  failedMulDivCalls?: number;
+  delegatedMulDivCalls?: number;
+  actualChecksum?: string | null;
   hookBound?: boolean;
   normalTrialReasons?: string[];
 }
@@ -132,6 +142,8 @@ export interface NegativeTestJudgment {
   trialId: string;
   fixtureMulDivCalls?: number;
   internalMulDivCalls?: number;
+  committedMulDivCalls?: number;
+  delegatedMulDivCalls?: number;
   hookBound?: boolean;
 }
 
@@ -460,6 +472,30 @@ export function judgeNegativeTest(
       );
     }
   }
+  if (spec.expectedExactCommitted !== undefined) {
+    const actualCommitted = obs.committedMulDivCalls ?? 0;
+    if (actualCommitted !== spec.expectedExactCommitted) {
+      reasons.push(
+        `COMMITTED_MULDIV_MISMATCH:expected=${spec.expectedExactCommitted}:actual=${actualCommitted}`,
+      );
+    }
+  }
+  if (spec.expectedExactDelegated !== undefined) {
+    const actualDelegated = obs.delegatedMulDivCalls ?? 0;
+    if (actualDelegated !== spec.expectedExactDelegated) {
+      reasons.push(
+        `DELEGATED_MULDIV_MISMATCH:expected=${spec.expectedExactDelegated}:actual=${actualDelegated}`,
+      );
+    }
+  }
+  if (spec.expectedExactChecksum !== undefined) {
+    const actualCsum = obs.actualChecksum?.toLowerCase() ?? null;
+    if (actualCsum !== spec.expectedExactChecksum.toLowerCase()) {
+      reasons.push(
+        `EXPECTED_PERTURBED_CHECKSUM_MISMATCH:expected=${spec.expectedExactChecksum.toLowerCase()}:actual=${actualCsum ?? "null"}`,
+      );
+    }
+  }
   if (spec.requireHookBound === true && obs.hookBound !== true) {
     reasons.push("EXPECTED_HOOK_BOUND_BUT_FALSE");
   }
@@ -495,6 +531,8 @@ export function judgeNegativeTest(
     trialId: obs.trialId,
     fixtureMulDivCalls: obs.fixtureMulDivCalls,
     internalMulDivCalls: obs.internalMulDivCalls,
+    committedMulDivCalls: obs.committedMulDivCalls,
+    delegatedMulDivCalls: obs.delegatedMulDivCalls,
     hookBound: obs.hookBound,
   };
 }
