@@ -152,6 +152,11 @@ export interface DeliveryServerOptions {
    */
   enableWin32MbtMulDivDirect?: boolean;
   /**
+   * Experimental opt-in non-trap (zero-INT3) dispatch fast-path (default OFF).
+   * Only active when both enableWin32MbtMulDiv and enableWin32MbtMulDivNonTrap are true.
+   */
+  enableWin32MbtMulDivNonTrap?: boolean;
+  /**
    * Test-only artificial response delay (ms) keyed by exact URL path (e.g. "/assets/kernelbase.dll").
    * Used only in automated unit tests for delayed-response, abort, and trial-boundary isolation.
    */
@@ -217,6 +222,12 @@ function buildBrowserHtml(): string {
       committed: 0,
       failed: 0,
       delegated: 0,
+      int3Traps: 0,
+      nonTrapCalls: 0,
+      nonTrapMode: false,
+      entryByteBefore: -1,
+      entryByteAfterBind: -1,
+      entryByteAfterRun: -1,
       hookBound: false,
     };
 
@@ -494,6 +505,7 @@ function buildBrowserHtml(): string {
       if (cfg.enableWin32MbtMulDiv && win32MbtModule) {
         runOptions.win32MbtMulDiv = true;
         runOptions.win32MbtMulDivDirect = Boolean(cfg.enableWin32MbtMulDivDirect);
+        runOptions.win32MbtMulDivNonTrap = Boolean(cfg.enableWin32MbtMulDivNonTrap);
         runOptions.win32MbtModule = win32MbtModule;
         runOptions.onWin32MbtStats = (stats) => {
           win32MbtStats = {
@@ -504,6 +516,12 @@ function buildBrowserHtml(): string {
             committed: Number(stats.committed || 0),
             failed: Number(stats.failed || 0),
             delegated: Number(stats.delegated || 0),
+            int3Traps: Number(stats.int3Traps || 0),
+            nonTrapCalls: Number(stats.nonTrapCalls || 0),
+            nonTrapMode: Boolean(stats.nonTrapMode),
+            entryByteBefore: typeof stats.entryByteBefore === "number" ? stats.entryByteBefore : -1,
+            entryByteAfterBind: typeof stats.entryByteAfterBind === "number" ? stats.entryByteAfterBind : -1,
+            entryByteAfterRun: typeof stats.entryByteAfterRun === "number" ? stats.entryByteAfterRun : -1,
             hookBound: Boolean(stats.hookBound),
           };
         };
@@ -910,6 +928,9 @@ export async function startDeliveryServer(
           enableWin32MbtMulDiv: Boolean(options.enableWin32MbtMulDiv),
           enableWin32MbtMulDivDirect: Boolean(
             options.enableWin32MbtMulDiv && options.enableWin32MbtMulDivDirect,
+          ),
+          enableWin32MbtMulDivNonTrap: Boolean(
+            options.enableWin32MbtMulDiv && options.enableWin32MbtMulDivNonTrap,
           ),
           win32WasmSha256,
         }),

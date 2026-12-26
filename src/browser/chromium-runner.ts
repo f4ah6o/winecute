@@ -44,6 +44,7 @@ import type {
 import {
   computeExclusiveTransferBreakdown,
   computePairedEffectDecomposition,
+  iqrNullable,
   medianNullable,
   normalizeTransferPathname,
   STANDARD_EFFECT_PAIRS,
@@ -69,7 +70,8 @@ export type ExecuteVariant =
   | "unmodified"
   | "patched_hook_disabled"
   | "patched_hook_enabled"
-  | "patched_hook_direct";
+  | "patched_hook_direct"
+  | "patched_hook_nontrap";
 
 export interface BrowserNetworkRecord {
   sessionId: string;
@@ -144,6 +146,11 @@ export interface ChromiumTrialResult {
   committedMulDivCalls: number;
   failedMulDivCalls: number;
   delegatedMulDivCalls: number;
+  int3Traps: number;
+  nonTrapCalls: number;
+  entryByteBefore: number;
+  entryByteAfterBind: number;
+  entryByteAfterRun: number;
   hookBound: boolean;
   doneMarkerSeen: boolean;
   deliveryPrepMs: number | null;
@@ -194,6 +201,7 @@ export interface DiagnosticSweepPoint {
   medianDeliveryPrepMs: number | null;
   medianFirstResponseMs: number | null;
   medianGuestDurationMs: number | null;
+  iqrGuestDurationMs: number | null;
   medianTotalWallClockMs: number | null;
   guestLoopOverZeroMs: number | null;
   nsPerCall: number | null;
@@ -468,6 +476,7 @@ export async function runSingleChromiumTrial(params: {
   warmupOk?: boolean;
   expectedMuldivWasmCalls?: number;
   expectHookBound?: boolean;
+  expectNonTrap?: boolean;
   timeoutMs?: number;
   summarizeServer: (trialId?: string) => ServerTransferSummary;
   resetServerLog: () => void;
@@ -674,6 +683,12 @@ export async function runSingleChromiumTrial(params: {
         committed?: number;
         failed?: number;
         delegated?: number;
+        int3Traps?: number;
+        nonTrapCalls?: number;
+        nonTrapMode?: boolean;
+        entryByteBefore?: number;
+        entryByteAfterBind?: number;
+        entryByteAfterRun?: number;
         hookBound?: boolean;
       };
       hookBound?: boolean;
@@ -745,6 +760,13 @@ export async function runSingleChromiumTrial(params: {
     const committedMulDivCalls = statsObj?.committed ?? handledMulDivCalls;
     const failedMulDivCalls = statsObj?.failed ?? 0;
     const delegatedMulDivCalls = statsObj?.delegated ?? 0;
+    const int3Traps = statsObj?.int3Traps ?? 0;
+    const nonTrapCalls = statsObj?.nonTrapCalls ?? 0;
+    const entryByteBefore = typeof statsObj?.entryByteBefore === "number" ? statsObj.entryByteBefore : -1;
+    const entryByteAfterBind =
+      typeof statsObj?.entryByteAfterBind === "number" ? statsObj.entryByteAfterBind : -1;
+    const entryByteAfterRun =
+      typeof statsObj?.entryByteAfterRun === "number" ? statsObj.entryByteAfterRun : -1;
     const hookBound = Boolean(statsObj?.hookBound ?? pageResult.hookBound);
 
     const windowAt = (cutoffEpochMs: number | null): TransferWindowSnapshot => {
@@ -851,6 +873,11 @@ export async function runSingleChromiumTrial(params: {
         internalMulDivCalls,
         hookBound,
         expectHookBound: params.expectHookBound,
+        expectNonTrap: params.expectNonTrap,
+        int3Traps,
+        nonTrapCalls,
+        entryByteAfterBind,
+        entryByteAfterRun,
       },
       params.oracle,
     );
@@ -891,6 +918,11 @@ export async function runSingleChromiumTrial(params: {
       committedMulDivCalls,
       failedMulDivCalls,
       delegatedMulDivCalls,
+      int3Traps,
+      nonTrapCalls,
+      entryByteBefore,
+      entryByteAfterBind,
+      entryByteAfterRun,
       hookBound,
       doneMarkerSeen: judgment.parsed.doneMarkerCount === 1,
       deliveryPrepMs: pageResult.deliveryPrepMs,
@@ -966,6 +998,11 @@ export async function runSingleChromiumTrial(params: {
       committedMulDivCalls: 0,
       failedMulDivCalls: 0,
       delegatedMulDivCalls: 0,
+      int3Traps: 0,
+      nonTrapCalls: 0,
+      entryByteBefore: -1,
+      entryByteAfterBind: -1,
+      entryByteAfterRun: -1,
       hookBound: false,
       doneMarkerSeen: false,
       deliveryPrepMs: null,
@@ -1051,10 +1088,13 @@ const REQUIRED_WIN32_NEGATIVE_TESTS = [
   "win32_fault_delta_wasm_changes_guest_checksum",
   "win32_single_call_perturb_exact_checksum",
   "win32_direct_single_call_perturb_exact_checksum",
+  "win32_nontrap_single_call_perturb_exact_checksum",
   "win32_wasm_sha256_mismatch_rejects_before_launch",
   "win32_build_record_disk_swap_rejects_before_launch",
   "win32_precommit_fault_zero_delegations",
   "win32_postcommit_fault_no_fallback",
+  "win32_nontrap_precommit_fault_zero_delegations",
+  "win32_nontrap_postcommit_fault_no_fallback",
 ];
 
 interface ConditionSpec {
@@ -1064,8 +1104,10 @@ interface ConditionSpec {
   executeOutDir: string;
   enableWin32MbtMulDiv: boolean;
   enableWin32MbtMulDivDirect?: boolean;
+  enableWin32MbtMulDivNonTrap?: boolean;
   expectedMuldivWasmCalls: number;
   expectHookBound: boolean;
+  expectNonTrap?: boolean;
 }
 
 export async function runBrowserEvalSuite(options: {
@@ -1203,6 +1245,28 @@ export async function runBrowserEvalSuite(options: {
         expectedMuldivWasmCalls: expectedTotalMulDivCalls,
         expectHookBound: true,
       },
+      {
+        name: "G_upstream_execute_plus_win32_mbt_nontrap",
+        mode: "full",
+        executeVariant: "patched_hook_nontrap",
+        executeOutDir: options.executeOutDir,
+        enableWin32MbtMulDiv: true,
+        enableWin32MbtMulDivNonTrap: true,
+        expectedMuldivWasmCalls: expectedTotalMulDivCalls,
+        expectHookBound: true,
+        expectNonTrap: true,
+      },
+      {
+        name: "H_winecute_delivery_plus_win32_mbt_nontrap",
+        mode: "specialized",
+        executeVariant: "patched_hook_nontrap",
+        executeOutDir: options.executeOutDir,
+        enableWin32MbtMulDiv: true,
+        enableWin32MbtMulDivNonTrap: true,
+        expectedMuldivWasmCalls: expectedTotalMulDivCalls,
+        expectHookBound: true,
+        expectNonTrap: true,
+      },
     );
   }
 
@@ -1312,6 +1376,7 @@ export async function runBrowserEvalSuite(options: {
           win32CapabilitiesPath: cond.enableWin32MbtMulDiv ? options.win32CapabilitiesPath : undefined,
           enableWin32MbtMulDiv: cond.enableWin32MbtMulDiv,
           enableWin32MbtMulDivDirect: Boolean(cond.enableWin32MbtMulDivDirect),
+          enableWin32MbtMulDivNonTrap: Boolean(cond.enableWin32MbtMulDivNonTrap),
           cacheControl: "no-store",
         });
         coldServers.set(cond.name, srv);
@@ -1346,6 +1411,7 @@ export async function runBrowserEvalSuite(options: {
               warmupOk: true,
               expectedMuldivWasmCalls: cond.expectedMuldivWasmCalls,
               expectHookBound: cond.expectHookBound,
+              expectNonTrap: cond.expectNonTrap,
               summarizeServer: srv.summarizeTransfer,
               resetServerLog: srv.resetTransferLog,
             });
@@ -1381,6 +1447,7 @@ export async function runBrowserEvalSuite(options: {
           win32CapabilitiesPath: cond.enableWin32MbtMulDiv ? options.win32CapabilitiesPath : undefined,
           enableWin32MbtMulDiv: cond.enableWin32MbtMulDiv,
           enableWin32MbtMulDivDirect: Boolean(cond.enableWin32MbtMulDivDirect),
+          enableWin32MbtMulDivNonTrap: Boolean(cond.enableWin32MbtMulDivNonTrap),
           cacheControl: "public, max-age=3600",
         });
         const prof = mkdtempSync(path.join(os.tmpdir(), `winecute-warm-${cond.name}-`));
@@ -1404,6 +1471,7 @@ export async function runBrowserEvalSuite(options: {
           warmupOk: true,
           expectedMuldivWasmCalls: cond.expectedMuldivWasmCalls,
           expectHookBound: cond.expectHookBound,
+          expectNonTrap: cond.expectNonTrap,
           summarizeServer: srv.summarizeTransfer,
           resetServerLog: srv.resetTransferLog,
         });
@@ -1440,6 +1508,7 @@ export async function runBrowserEvalSuite(options: {
             warmupOk: warmupPassed.get(cond.name) ?? false,
             expectedMuldivWasmCalls: cond.expectedMuldivWasmCalls,
             expectHookBound: cond.expectHookBound,
+            expectNonTrap: cond.expectNonTrap,
             summarizeServer: srv.summarizeTransfer,
             resetServerLog: srv.resetTransferLog,
           });
@@ -1491,6 +1560,7 @@ export async function runBrowserEvalSuite(options: {
         oracleForTrial?: ReferenceOracle;
         expectedMuldivWasmCalls?: number;
         expectHookBound?: boolean;
+        expectNonTrap?: boolean;
         branchASucceeded?: boolean;
         branchBSucceededOnNormal?: boolean;
       },
@@ -1515,6 +1585,7 @@ export async function runBrowserEvalSuite(options: {
           oracle: extra?.oracleForTrial,
           expectedMuldivWasmCalls: extra?.expectedMuldivWasmCalls,
           expectHookBound: extra?.expectHookBound,
+          expectNonTrap: extra?.expectNonTrap,
           summarizeServer: server.summarizeTransfer,
           resetServerLog: server.resetTransferLog,
         });
@@ -1553,6 +1624,11 @@ export async function runBrowserEvalSuite(options: {
           actualChecksum: trial.checksum,
           hookBound: trial.hookBound,
           normalTrialReasons: trial.judgmentReasons,
+          int3Traps: trial.int3Traps,
+          nonTrapCalls: trial.nonTrapCalls,
+          entryByteBefore: trial.entryByteBefore,
+          entryByteAfterBind: trial.entryByteAfterBind,
+          entryByteAfterRun: trial.entryByteAfterRun,
         });
         negativeTests.push(judged);
       } finally {
@@ -1896,6 +1972,43 @@ export async function runBrowserEvalSuite(options: {
         },
       );
 
+      // 15. Single-call +1 perturb on non-trap path -> proves non-trap path calls real Wasm export with 0 INT3 traps & no 0xCC patch
+      await runNegativeCase(
+        {
+          name: "win32_nontrap_single_call_perturb_exact_checksum",
+          expectSuccess: false,
+          expectedExactFixtureMulDivCalls: expectedTotalMulDivCalls,
+          expectedExactCommitted: expectedTotalMulDivCalls,
+          expectedExactDelegated: 0,
+          expectedExactInt3Traps: 0,
+          expectedExactNonTrapCalls: expectedTotalMulDivCalls,
+          forbidInt3EntryByte: true,
+          expectedExactChecksum: singlePerturbExpected.checksum,
+          requireHookBound: true,
+          requireNormalTrialReasonPrefix: "CHECKSUM_MISMATCH",
+        },
+        {
+          mode: "specialized",
+          executeOutDir: options.executeOutDir,
+          probeExePath: options.probeExePath,
+          probeHelperDllPath: options.probeHelperDllPath,
+          probeBranchBDllPath: options.probeBranchBDllPath,
+          specializedDistDir: options.specializedDistDir,
+          win32WasmBytesOverride: singlePerturbWasm,
+          testOnlyExpectedWin32WasmSha256: sha256Bytes(singlePerturbWasm),
+          win32CapabilitiesPath: options.win32CapabilitiesPath,
+          enableWin32MbtMulDiv: true,
+          enableWin32MbtMulDivNonTrap: true,
+        },
+        "a",
+        {
+          oracleForTrial: oracleA,
+          expectedMuldivWasmCalls: expectedTotalMulDivCalls,
+          expectHookBound: true,
+          expectNonTrap: true,
+        },
+      );
+
       // 9. Corrupted win32_mbt.wasm SHA-256 mismatch (in-transit) -> rejected before launch (0 calls)
       await runNegativeCase(
         {
@@ -2079,6 +2192,98 @@ export async function runBrowserEvalSuite(options: {
           trialId: "neg_win32_postcommit_fault_no_fallback",
         });
       }
+
+      // 16. Non-trap pre-commit fault (RSP=0x1000) -> 0 committed, 0 delegated, 0 INT3 traps, 0 non-trap calls, no 0xCC patch
+      if (options.faultProbeExePath && existsSync(options.faultProbeExePath)) {
+        await runNegativeCase(
+          {
+            name: "win32_nontrap_precommit_fault_zero_delegations",
+            expectSuccess: false,
+            expectedPhase: "guest_exec",
+            expectedGuestExitCodeNonZero: true,
+            expectedGuestOutputSubstring: "WINECUTE_FAULT_PROBE_START",
+            forbidGuestOutputSubstring: "WINECUTE_FAULT_PROBE_UNEXPECTED_RETURN",
+            expectedExactFixtureMulDivCalls: 0,
+            expectedMaxTotalMulDivCalls: 0,
+            expectedExactCommitted: 0,
+            expectedExactDelegated: 0,
+            expectedExactInt3Traps: 0,
+            expectedExactNonTrapCalls: 0,
+            forbidInt3EntryByte: true,
+            requireHookBound: true,
+          },
+          {
+            mode: "specialized",
+            executeOutDir: options.executeOutDir,
+            probeExePath: options.faultProbeExePath,
+            probeHelperDllPath: options.probeHelperDllPath,
+            probeBranchBDllPath: options.probeBranchBDllPath,
+            specializedDistDir: options.specializedDistDir,
+            win32WasmPath: options.win32WasmPath,
+            expectedWin32WasmSha256,
+            win32CapabilitiesPath: options.win32CapabilitiesPath,
+            enableWin32MbtMulDiv: true,
+            enableWin32MbtMulDivNonTrap: true,
+          },
+          "a",
+        );
+      } else {
+        negativeTests.push({
+          name: "win32_nontrap_precommit_fault_zero_delegations",
+          passed: false,
+          reasons: ["MISSING_FAULT_PROBE_EXE"],
+          phase: "setup",
+          errorCode: "MISSING_FAULT_PROBE_EXE",
+          targetUrl: null,
+          httpStatus: null,
+          trialId: "neg_win32_nontrap_precommit_fault_zero_delegations",
+        });
+      }
+
+      // 17. Non-trap post-commit fault (unmapped return addr 0x1000) -> committed=1, nonTrapCalls=1, int3Traps=0, no 0xCC patch
+      if (options.postCommitFaultProbeExePath && existsSync(options.postCommitFaultProbeExePath)) {
+        await runNegativeCase(
+          {
+            name: "win32_nontrap_postcommit_fault_no_fallback",
+            expectSuccess: false,
+            expectedPhase: "guest_exec",
+            expectedGuestExitCodeNonZero: true,
+            expectedGuestOutputSubstring: "WINECUTE_POSTCOMMIT_FAULT_START",
+            forbidGuestOutputSubstring: "WINECUTE_POSTCOMMIT_FAULT_UNEXPECTED_RETURN",
+            expectedExactCommitted: 1,
+            expectedExactDelegated: 0,
+            expectedExactInt3Traps: 0,
+            expectedExactNonTrapCalls: 1,
+            forbidInt3EntryByte: true,
+            requireHookBound: true,
+          },
+          {
+            mode: "specialized",
+            executeOutDir: options.executeOutDir,
+            probeExePath: options.postCommitFaultProbeExePath,
+            probeHelperDllPath: options.probeHelperDllPath,
+            probeBranchBDllPath: options.probeBranchBDllPath,
+            specializedDistDir: options.specializedDistDir,
+            win32WasmPath: options.win32WasmPath,
+            expectedWin32WasmSha256,
+            win32CapabilitiesPath: options.win32CapabilitiesPath,
+            enableWin32MbtMulDiv: true,
+            enableWin32MbtMulDivNonTrap: true,
+          },
+          "a",
+        );
+      } else {
+        negativeTests.push({
+          name: "win32_nontrap_postcommit_fault_no_fallback",
+          passed: false,
+          reasons: ["MISSING_POSTCOMMIT_FAULT_PROBE_EXE"],
+          phase: "setup",
+          errorCode: "MISSING_POSTCOMMIT_FAULT_PROBE_EXE",
+          targetUrl: null,
+          httpStatus: null,
+          trialId: "neg_win32_nontrap_postcommit_fault_no_fallback",
+        });
+      }
     }
   }
 
@@ -2107,12 +2312,13 @@ export async function runBrowserEvalSuite(options: {
 
   if (diagRequested) {
     const sweepIterations = [0, 1000, 10000, 100000, 500000];
-    const sweepTrialsPerPoint = 2;
+    const sweepTrialsPerPoint = 5;
     const sweepConditions = conditions.filter(
       (c) =>
         c.name === "A_upstream_execute_standard" ||
         c.name === "C_upstream_execute_plus_win32_mbt" ||
-        c.name === "E_upstream_execute_plus_win32_mbt_direct",
+        c.name === "E_upstream_execute_plus_win32_mbt_direct" ||
+        c.name === "G_upstream_execute_plus_win32_mbt_nontrap",
     );
     const sweepOracles = new Map<number, ReferenceOracle>();
     for (const n of sweepIterations) {
@@ -2130,23 +2336,32 @@ export async function runBrowserEvalSuite(options: {
 
     const iterationSweep: DiagnosticSweepPoint[] = [];
     const diagWarmups: Array<{ key: string; ok: boolean; error: string | null }> = [];
-    for (const cond of sweepConditions) {
-      const srv = await startDeliveryServer({
-        mode: cond.mode,
-        executeOutDir: cond.executeOutDir,
-        probeExePath: options.probeExePath,
-        probeHelperDllPath: options.probeHelperDllPath,
-        probeBranchBDllPath: options.probeBranchBDllPath,
-        specializedDistDir: cond.mode === "specialized" ? options.specializedDistDir : undefined,
-        win32WasmPath: cond.enableWin32MbtMulDiv ? options.win32WasmPath : undefined,
-        expectedWin32WasmSha256: cond.enableWin32MbtMulDiv ? expectedWin32WasmSha256 : undefined,
-        win32CapabilitiesPath: cond.enableWin32MbtMulDiv ? options.win32CapabilitiesPath : undefined,
-        enableWin32MbtMulDiv: cond.enableWin32MbtMulDiv,
-        enableWin32MbtMulDivDirect: Boolean(cond.enableWin32MbtMulDivDirect),
-        cacheControl: "public, max-age=3600",
-      });
-      const prof = mkdtempSync(path.join(os.tmpdir(), `winecute-diag-sweep-${cond.name}-`));
-      try {
+    const diagServers = new Map<string, RunningDeliveryServer>();
+    const diagProfiles = new Map<string, string>();
+    const diagWarmOk = new Map<string, boolean>();
+    const diagBuckets = new Map<string, ChromiumTrialResult[]>();
+
+    try {
+      for (const cond of sweepConditions) {
+        const srv = await startDeliveryServer({
+          mode: cond.mode,
+          executeOutDir: cond.executeOutDir,
+          probeExePath: options.probeExePath,
+          probeHelperDllPath: options.probeHelperDllPath,
+          probeBranchBDllPath: options.probeBranchBDllPath,
+          specializedDistDir: cond.mode === "specialized" ? options.specializedDistDir : undefined,
+          win32WasmPath: cond.enableWin32MbtMulDiv ? options.win32WasmPath : undefined,
+          expectedWin32WasmSha256: cond.enableWin32MbtMulDiv ? expectedWin32WasmSha256 : undefined,
+          win32CapabilitiesPath: cond.enableWin32MbtMulDiv ? options.win32CapabilitiesPath : undefined,
+          enableWin32MbtMulDiv: cond.enableWin32MbtMulDiv,
+          enableWin32MbtMulDivDirect: Boolean(cond.enableWin32MbtMulDivDirect),
+          enableWin32MbtMulDivNonTrap: Boolean(cond.enableWin32MbtMulDivNonTrap),
+          cacheControl: "public, max-age=3600",
+        });
+        const prof = mkdtempSync(path.join(os.tmpdir(), `winecute-diag-sweep-${cond.name}-`));
+        diagServers.set(cond.name, srv);
+        diagProfiles.set(cond.name, prof);
+
         // Warmup once and verify it succeeded
         srv.setTrialInput({ trialId: `diag_warmup_${cond.name}`, seed, iterations: 1000, branch: "a" });
         const { trial: warmRes } = await runSingleChromiumTrial({
@@ -2164,20 +2379,26 @@ export async function runBrowserEvalSuite(options: {
           warmupOk: true,
           expectedMuldivWasmCalls: cond.enableWin32MbtMulDiv ? 1000 + PROBE_ABI_MULDIV_CALLS : 0,
           expectHookBound: cond.expectHookBound,
+          expectNonTrap: cond.expectNonTrap,
           summarizeServer: srv.summarizeTransfer,
           resetServerLog: srv.resetTransferLog,
         });
+        diagWarmOk.set(cond.name, warmRes.ok);
         diagWarmups.push({
           key: `DIAG_${cond.name}:warm`,
           ok: warmRes.ok,
           error: warmRes.ok ? null : warmRes.judgmentReasons.join("; "),
         });
+      }
 
-        let baselineZeroGuestMs: number | null = null;
-        for (const n of sweepIterations) {
-          const expectedCalls = cond.enableWin32MbtMulDiv ? n + PROBE_ABI_MULDIV_CALLS : 0;
-          const subTrials: ChromiumTrialResult[] = [];
-          for (let k = 1; k <= sweepTrialsPerPoint; k++) {
+      // Interleaved execution across A/C/E/G (rotated condition order per round k)
+      for (const n of sweepIterations) {
+        for (let k = 1; k <= sweepTrialsPerPoint; k++) {
+          for (let offset = 0; offset < sweepConditions.length; offset++) {
+            const cond = sweepConditions[(k - 1 + offset) % sweepConditions.length]!;
+            const srv = diagServers.get(cond.name)!;
+            const prof = diagProfiles.get(cond.name)!;
+            const expectedCalls = cond.enableWin32MbtMulDiv ? n + PROBE_ABI_MULDIV_CALLS : 0;
             const tid = `diag_${cond.name}_N${n}_${k}`;
             srv.setTrialInput({ trialId: tid, seed, iterations: n, branch: "a" });
             const { trial } = await runSingleChromiumTrial({
@@ -2192,17 +2413,29 @@ export async function runBrowserEvalSuite(options: {
               trialIndex: k,
               profileDir: prof,
               oracle: sweepOracles.get(n),
-              warmupOk: warmRes.ok,
+              warmupOk: diagWarmOk.get(cond.name) ?? false,
               expectedMuldivWasmCalls: expectedCalls,
               expectHookBound: cond.expectHookBound,
+              expectNonTrap: cond.expectNonTrap,
               summarizeServer: srv.summarizeTransfer,
               resetServerLog: srv.resetTransferLog,
             });
-            subTrials.push(trial);
+            const bKey = `${cond.name}:N${n}`;
+            const list = diagBuckets.get(bKey) ?? [];
+            list.push(trial);
+            diagBuckets.set(bKey, list);
           }
+        }
+      }
+
+      for (const cond of sweepConditions) {
+        let baselineZeroGuestMs: number | null = null;
+        for (const n of sweepIterations) {
+          const subTrials = diagBuckets.get(`${cond.name}:N${n}`) ?? [];
           const passed = subTrials.filter((t) => t.ok);
           const validPerf = subTrials.filter((t) => t.ok && t.perfVerdict === "VALID");
           const medGuest = medianNullable(validPerf.map((t) => t.guestDurationMs));
+          const iqrGuest = iqrNullable(validPerf.map((t) => t.guestDurationMs));
           if (n === 0) {
             baselineZeroGuestMs = medGuest;
           }
@@ -2224,6 +2457,7 @@ export async function runBrowserEvalSuite(options: {
             medianDeliveryPrepMs: medianNullable(validPerf.map((t) => t.deliveryPrepMs)),
             medianFirstResponseMs: medianNullable(validPerf.map((t) => t.firstResponseMs)),
             medianGuestDurationMs: medGuest,
+            iqrGuestDurationMs: iqrGuest,
             medianTotalWallClockMs: medianNullable(validPerf.map((t) => t.totalWallClockMs)),
             guestLoopOverZeroMs,
             nsPerCall,
@@ -2231,8 +2465,12 @@ export async function runBrowserEvalSuite(options: {
             subTrialFailures,
           });
         }
-      } finally {
+      }
+    } finally {
+      for (const srv of diagServers.values()) {
         await srv.close();
+      }
+      for (const prof of diagProfiles.values()) {
         safeRemoveDir(prof);
       }
     }
@@ -2268,7 +2506,7 @@ export async function runBrowserEvalSuite(options: {
     });
 
     diagnostics = {
-      note: "Diagnostic-only N-scaling sweep (warm, 2 trials/point, zero per-call timers) and benchmark stage breakdown",
+      note: "Diagnostic-only interleaved N-scaling sweep (warm, 5 trials/point across A/C/E/G, zero per-call timers) and benchmark stage breakdown",
       status: diagCheck.status,
       passed: diagCheck.passed,
       reasons: diagCheck.reasons,

@@ -74,6 +74,11 @@ export interface TrialJudgmentInput {
   internalMulDivCalls?: number;
   hookBound?: boolean;
   expectHookBound?: boolean;
+  expectNonTrap?: boolean;
+  int3Traps?: number;
+  nonTrapCalls?: number;
+  entryByteAfterBind?: number;
+  entryByteAfterRun?: number;
 }
 
 export interface TrialJudgment {
@@ -103,6 +108,9 @@ export interface NegativeTestExpectation {
   expectedExactChecksum?: string;
   requireHookBound?: boolean;
   requireNormalTrialReasonPrefix?: string;
+  expectedExactInt3Traps?: number;
+  expectedExactNonTrapCalls?: number;
+  forbidInt3EntryByte?: boolean;
 }
 
 export interface NegativeTestObservation {
@@ -129,6 +137,11 @@ export interface NegativeTestObservation {
   actualChecksum?: string | null;
   hookBound?: boolean;
   normalTrialReasons?: string[];
+  int3Traps?: number;
+  nonTrapCalls?: number;
+  entryByteBefore?: number;
+  entryByteAfterBind?: number;
+  entryByteAfterRun?: number;
 }
 
 export interface NegativeTestJudgment {
@@ -145,6 +158,11 @@ export interface NegativeTestJudgment {
   committedMulDivCalls?: number;
   delegatedMulDivCalls?: number;
   hookBound?: boolean;
+  int3Traps?: number;
+  nonTrapCalls?: number;
+  entryByteBefore?: number;
+  entryByteAfterBind?: number;
+  entryByteAfterRun?: number;
 }
 
 export type PerfVerdict = "VALID" | "INVALID";
@@ -463,6 +481,22 @@ export function judgeNormalTrial(
       reasons.push(`UNEXPECTED_INTERNAL_MULDIV_CALLS:${trial.internalMulDivCalls}`);
     }
   }
+  if (trial.expectNonTrap === true) {
+    if ((trial.int3Traps ?? 0) !== 0) {
+      reasons.push(`UNEXPECTED_INT3_TRAPS:${trial.int3Traps}`);
+    }
+    if ((trial.nonTrapCalls ?? 0) !== trial.expectedMuldivWasmCalls) {
+      reasons.push(
+        `NONTRAP_CALLS_MISMATCH:expected=${trial.expectedMuldivWasmCalls}:actual=${trial.nonTrapCalls ?? 0}`,
+      );
+    }
+    if (trial.entryByteAfterBind === 0xcc || trial.entryByteAfterRun === 0xcc) {
+      reasons.push("UNEXPECTED_INT3_PATCH_IN_NONTRAP_MODE");
+    }
+    if (trial.entryByteAfterBind === undefined || trial.entryByteAfterBind < 0) {
+      reasons.push("MISSING_NONTRAP_ENTRY_BYTE_VERIFICATION");
+    }
+  }
 
   if (oracle) {
     if (parsed.checksum !== oracle.checksum) {
@@ -604,6 +638,29 @@ export function judgeNegativeTest(
   if (spec.requireHookBound === true && obs.hookBound !== true) {
     reasons.push("EXPECTED_HOOK_BOUND_BUT_FALSE");
   }
+  if (spec.expectedExactInt3Traps !== undefined) {
+    const actualTraps = obs.int3Traps ?? 0;
+    if (actualTraps !== spec.expectedExactInt3Traps) {
+      reasons.push(`INT3_TRAPS_MISMATCH:expected=${spec.expectedExactInt3Traps}:actual=${actualTraps}`);
+    }
+  }
+  if (spec.expectedExactNonTrapCalls !== undefined) {
+    const actualNonTrap = obs.nonTrapCalls ?? 0;
+    if (actualNonTrap !== spec.expectedExactNonTrapCalls) {
+      reasons.push(
+        `NONTRAP_CALLS_MISMATCH:expected=${spec.expectedExactNonTrapCalls}:actual=${actualNonTrap}`,
+      );
+    }
+  }
+  if (spec.forbidInt3EntryByte === true) {
+    if (obs.entryByteAfterBind === undefined || obs.entryByteAfterBind < 0) {
+      reasons.push("MISSING_ENTRY_BYTE_AFTER_BIND");
+    } else if (obs.entryByteAfterBind === 0xcc || obs.entryByteAfterRun === 0xcc) {
+      reasons.push(
+        `FORBIDDEN_INT3_BYTE_DETECTED:afterBind=${obs.entryByteAfterBind}:afterRun=${obs.entryByteAfterRun ?? -1}`,
+      );
+    }
+  }
 
   if (spec.requireConditionAPassed && !obs.conditionAPassed) {
     reasons.push("BASELINE_CONDITION_A_DID_NOT_PASS");
@@ -639,6 +696,11 @@ export function judgeNegativeTest(
     committedMulDivCalls: obs.committedMulDivCalls,
     delegatedMulDivCalls: obs.delegatedMulDivCalls,
     hookBound: obs.hookBound,
+    int3Traps: obs.int3Traps,
+    nonTrapCalls: obs.nonTrapCalls,
+    entryByteBefore: obs.entryByteBefore,
+    entryByteAfterBind: obs.entryByteAfterBind,
+    entryByteAfterRun: obs.entryByteAfterRun,
   };
 }
 

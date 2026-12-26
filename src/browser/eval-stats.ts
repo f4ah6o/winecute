@@ -250,7 +250,10 @@ export interface EffectPairSpec {
     | "combined"
     | "patch_overhead_control"
     | "fastpath_vs_old"
-    | "fastpath_vs_wine";
+    | "fastpath_vs_wine"
+    | "nontrap_vs_wine"
+    | "nontrap_vs_int3"
+    | "nontrap_vs_old";
   note: string;
 }
 
@@ -373,6 +376,48 @@ export const STANDARD_EFFECT_PAIRS: ReadonlyArray<EffectPairSpec> = [
     toCondition: "F_winecute_delivery_plus_win32_mbt_direct",
     effectKind: "combined",
     note: "Combined delivery + direct fastpath effect vs A",
+  },
+  {
+    fromCondition: "G_upstream_execute_plus_win32_mbt_nontrap",
+    toCondition: "H_winecute_delivery_plus_win32_mbt_nontrap",
+    effectKind: "delivery",
+    note: "Delivery specialization effect (non-trap dispatch ON)",
+  },
+  {
+    fromCondition: "A_upstream_execute_standard",
+    toCondition: "G_upstream_execute_plus_win32_mbt_nontrap",
+    effectKind: "nontrap_vs_wine",
+    note: "Non-trap Wasm dispatch vs original Wine MulDiv (standard delivery)",
+  },
+  {
+    fromCondition: "B_winecute_delivery",
+    toCondition: "H_winecute_delivery_plus_win32_mbt_nontrap",
+    effectKind: "nontrap_vs_wine",
+    note: "Non-trap Wasm dispatch vs original Wine MulDiv (specialized delivery)",
+  },
+  {
+    fromCondition: "E_upstream_execute_plus_win32_mbt_direct",
+    toCondition: "G_upstream_execute_plus_win32_mbt_nontrap",
+    effectKind: "nontrap_vs_int3",
+    note: "Non-trap dispatch vs INT3 direct fastpath (isolates INT3 trap overhead, standard delivery)",
+  },
+  {
+    fromCondition: "F_winecute_delivery_plus_win32_mbt_direct",
+    toCondition: "H_winecute_delivery_plus_win32_mbt_nontrap",
+    effectKind: "nontrap_vs_int3",
+    note: "Non-trap dispatch vs INT3 direct fastpath (isolates INT3 trap overhead, specialized delivery)",
+  },
+  {
+    fromCondition: "C_upstream_execute_plus_win32_mbt",
+    toCondition: "G_upstream_execute_plus_win32_mbt_nontrap",
+    effectKind: "nontrap_vs_old",
+    note: "Non-trap dispatch vs INT3 JS trampoline (standard delivery)",
+  },
+  {
+    fromCondition: "A_upstream_execute_standard",
+    toCondition: "H_winecute_delivery_plus_win32_mbt_nontrap",
+    effectKind: "combined",
+    note: "Combined delivery + non-trap dispatch effect vs A",
   },
 ];
 
