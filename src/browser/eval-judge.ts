@@ -695,12 +695,14 @@ export function judgeNormalTrial(
     } else if (trial.kwemuEntryFallbacks !== 0) {
       reasons.push(`UNEXPECTED_KWEMU_ENTRY_FALLBACKS:${trial.kwemuEntryFallbacks}`);
     }
-    if (trial.prologueMismatches !== undefined && trial.prologueMismatches !== null) {
-      if (!isValidNonNegInt(trial.prologueMismatches)) {
-        reasons.push(`INVALID_PROLOGUE_MISMATCHES_COUNTER:${String(trial.prologueMismatches)}`);
-      } else if (trial.prologueMismatches !== 0) {
-        reasons.push(`UNEXPECTED_PROLOGUE_MISMATCH:${trial.prologueMismatches}`);
+    if (trial.prologueMismatches === undefined || trial.prologueMismatches === null) {
+      if (trial.schemaVersion === undefined || trial.schemaVersion >= 6) {
+        reasons.push("MISSING_PROLOGUE_MISMATCHES_OBSERVATION");
       }
+    } else if (!isValidNonNegInt(trial.prologueMismatches)) {
+      reasons.push(`INVALID_PROLOGUE_MISMATCHES_COUNTER:${String(trial.prologueMismatches)}`);
+    } else if (trial.prologueMismatches !== 0) {
+      reasons.push(`UNEXPECTED_PROLOGUE_MISMATCH:${trial.prologueMismatches}`);
     }
     if (trial.entryByteBefore === undefined || trial.entryByteBefore === null) {
       reasons.push("MISSING_NONTRAP_ENTRY_BYTE_BEFORE");

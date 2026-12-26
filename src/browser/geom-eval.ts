@@ -75,20 +75,82 @@ export function parseGeomSummary(stdout: string): GeomSummaryLine | null {
     .replace(/\r\n/g, "\n")
     .split("\n")
     .map((l) => l.trim());
+  const matches: GeomSummaryLine[] = [];
   for (const line of lines) {
     const m = line.match(GEOM_SUMMARY_RE);
     if (m) {
-      return {
+      matches.push({
         mode: m[1] as "low" | "high",
         entities: Number(m[2]),
         visible: Number(m[3]),
         clipped: Number(m[4]),
         directCalls: Number(m[5]),
         indirectCalls: Number(m[6]),
-      };
+      });
     }
   }
-  return null;
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+export function validateGeomSummaryAgainstOracle(
+  stdout: string,
+  expected: GeomSummaryLine,
+): string[] {
+  const lines = stdout
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((l) => l.trim());
+  const summaryLines = lines.filter((l) => l.startsWith("GEOM_SUMMARY"));
+  if (summaryLines.length === 0) return ["MISSING_GEOM_SUMMARY"];
+  if (summaryLines.length > 1) return [`DUPLICATE_GEOM_SUMMARY:${summaryLines.length}`];
+  const parsed = parseGeomSummary(stdout);
+  if (!parsed) return [`MALFORMED_GEOM_SUMMARY:${summaryLines[0]}`];
+  const reasons: string[] = [];
+  if (parsed.mode !== expected.mode) {
+    reasons.push(`GEOM_SUMMARY_MODE_MISMATCH:expected=${expected.mode}:actual=${parsed.mode}`);
+  }
+  if (parsed.entities !== expected.entities) {
+    reasons.push(
+      `GEOM_SUMMARY_ENTITIES_MISMATCH:expected=${expected.entities}:actual=${parsed.entities}`,
+    );
+  }
+  if (parsed.visible !== expected.visible) {
+    reasons.push(
+      `GEOM_SUMMARY_VISIBLE_MISMATCH:expected=${expected.visible}:actual=${parsed.visible}`,
+    );
+  }
+  if (parsed.clipped !== expected.clipped) {
+    reasons.push(
+      `GEOM_SUMMARY_CLIPPED_MISMATCH:expected=${expected.clipped}:actual=${parsed.clipped}`,
+    );
+  }
+  if (parsed.directCalls !== expected.directCalls) {
+    reasons.push(
+      `GEOM_SUMMARY_DIRECT_CALLS_MISMATCH:expected=${expected.directCalls}:actual=${parsed.directCalls}`,
+    );
+  }
+  if (parsed.indirectCalls !== expected.indirectCalls) {
+    reasons.push(
+      `GEOM_SUMMARY_INDIRECT_CALLS_MISMATCH:expected=${expected.indirectCalls}:actual=${parsed.indirectCalls}`,
+    );
+  }
+  return reasons;
+}
+
+function applyGeomSummaryJudgment(
+  trial: ChromiumTrialResult,
+  fullStdout: string,
+  expected: GeomSummaryLine,
+): void {
+  const geomReasons = validateGeomSummaryAgainstOracle(fullStdout, expected);
+  if (geomReasons.length > 0) {
+    trial.ok = false;
+    trial.judgmentReasons.push(...geomReasons);
+    trial.perfVerdict = "INVALID";
+    if (!trial.perfInvalidReasons.includes("FUNCTIONAL_TRIAL_FAILED")) {
+      trial.perfInvalidReasons.push("FUNCTIONAL_TRIAL_FAILED");
+    }
+  }
 }
 
 export const GEOM_EFFECT_PAIRS: ReadonlyArray<EffectPairSpec> = [
@@ -390,7 +452,7 @@ export async function runGeomEvalSuite(options: {
               path.join(os.tmpdir(), `winecute-geom-cold-${ps.preset}-${cond.name}-${round}-`),
             );
             try {
-              const { trial } = await runSingleChromiumTrial({
+              const { trial, fullStdout } = await runSingleChromiumTrial({
                 trialId,
                 chromeBin,
                 baseUrl: srv.baseUrl,
@@ -412,6 +474,7 @@ export async function runGeomEvalSuite(options: {
                 summarizeServer: srv.summarizeTransfer,
                 resetServerLog: srv.resetTransferLog,
               });
+              applyGeomSummaryJudgment(trial, fullStdout, oracle.geomSummary);
               trials.push(trial);
             } finally {
               safeRemoveDir(profileDir);
@@ -459,7 +522,7 @@ export async function runGeomEvalSuite(options: {
             iterations: ps.entities,
             branch: ps.branch,
           });
-          const { trial: wTrial } = await runSingleChromiumTrial({
+          const { trial: wTrial, fullStdout: wStdout } = await runSingleChromiumTrial({
             trialId: warmupId,
             chromeBin,
             baseUrl: srv.baseUrl,
@@ -481,6 +544,7 @@ export async function runGeomEvalSuite(options: {
             summarizeServer: srv.summarizeTransfer,
             resetServerLog: srv.resetTransferLog,
           });
+          applyGeomSummaryJudgment(wTrial, wStdout, oracle.geomSummary);
           warmupOkMap.set(cond.name, wTrial.ok);
           warmups.push({
             key: `${ps.preset}:${cond.name}:warm`,
@@ -505,7 +569,7 @@ export async function runGeomEvalSuite(options: {
               iterations: ps.entities,
               branch: ps.branch,
             });
-            const { trial } = await runSingleChromiumTrial({
+            const { trial, fullStdout } = await runSingleChromiumTrial({
               trialId,
               chromeBin,
               baseUrl: srv.baseUrl,
@@ -527,6 +591,7 @@ export async function runGeomEvalSuite(options: {
               summarizeServer: srv.summarizeTransfer,
               resetServerLog: srv.resetTransferLog,
             });
+            applyGeomSummaryJudgment(trial, fullStdout, oracle.geomSummary);
             trials.push(trial);
           }
         }
@@ -599,7 +664,7 @@ export async function runGeomEvalSuite(options: {
     const prof2 = mkdtempSync(path.join(os.tmpdir(), "winecute-geom-restart-2-"));
     try {
       srv.setTrialInput({ trialId: "geom_restart_1", seed: 1337, iterations: 1500, branch: "a" });
-      const { trial: t1 } = await runSingleChromiumTrial({
+      const { trial: t1, fullStdout: t1Stdout } = await runSingleChromiumTrial({
         trialId: "geom_restart_1",
         chromeBin,
         baseUrl: srv.baseUrl,
@@ -619,9 +684,10 @@ export async function runGeomEvalSuite(options: {
         summarizeServer: srv.summarizeTransfer,
         resetServerLog: srv.resetTransferLog,
       });
+      applyGeomSummaryJudgment(t1, t1Stdout, oracleLow.geomSummary);
 
       srv.setTrialInput({ trialId: "geom_restart_2", seed: 4242, iterations: 1500, branch: "a" });
-      const { trial: t2 } = await runSingleChromiumTrial({
+      const { trial: t2, fullStdout: t2Stdout } = await runSingleChromiumTrial({
         trialId: "geom_restart_2",
         chromeBin,
         baseUrl: srv.baseUrl,
@@ -641,6 +707,7 @@ export async function runGeomEvalSuite(options: {
         summarizeServer: srv.summarizeTransfer,
         resetServerLog: srv.resetTransferLog,
       });
+      applyGeomSummaryJudgment(t2, t2Stdout, oracleRestart.geomSummary);
 
       const reasons: string[] = [];
       if (!t1.ok) reasons.push(`RUN1_FAILED:${t1.judgmentReasons.join(",")}`);
@@ -649,8 +716,10 @@ export async function runGeomEvalSuite(options: {
       if (t1.staleBindingDetected === true || t2.staleBindingDetected === true) {
         reasons.push("STALE_BINDING_DETECTED");
       }
-      if ((t1.prologueMismatches ?? 0) !== 0 || (t2.prologueMismatches ?? 0) !== 0) {
-        reasons.push("UNEXPECTED_PROLOGUE_MISMATCH");
+      if (t1.prologueMismatches !== 0 || t2.prologueMismatches !== 0) {
+        reasons.push(
+          `UNEXPECTED_OR_MISSING_PROLOGUE_MISMATCH:t1=${String(t1.prologueMismatches)}:t2=${String(t2.prologueMismatches)}`,
+        );
       }
       regressionAndNegativeTests.push({
         name: "geom_nontrap_process_restart_isolation",

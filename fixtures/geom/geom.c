@@ -115,7 +115,7 @@ int main(int argc, char **argv) {
     emit_out("ERROR: failed to get kernel32.dll handle\n");
     return 2;
   }
-  volatile muldiv_fn_t indirect_muldiv = (muldiv_fn_t)GetProcAddress(hK32, "MulDiv");
+  volatile muldiv_fn_t indirect_muldiv = (muldiv_fn_t)(void *)GetProcAddress(hK32, "MulDiv");
   if (!indirect_muldiv) {
     emit_out("ERROR: failed to resolve kernel32!MulDiv\n");
     return 3;
@@ -237,7 +237,8 @@ int main(int argc, char **argv) {
     cam_x += ((sx - cam_x) >> 10);
     cam_y += ((sy - cam_y) >> 10);
 
-    uint32_t mix = (uint32_t)(sx ^ (sy << 1) ^ (clip_ratio * 3) ^ lod_val ^ depth_metric ^ node->flags);
+    uint32_t mix = (uint32_t)sx ^ ((uint32_t)sy << 1) ^ (uint32_t)(clip_ratio * 3) ^
+                   (uint32_t)lod_val ^ (uint32_t)depth_metric ^ (uint32_t)node->flags;
     checksum = fnv1a_u32(checksum, mix);
   }
 
