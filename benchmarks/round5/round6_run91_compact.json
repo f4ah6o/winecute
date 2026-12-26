@@ -1,0 +1,137 @@
+{
+  "schemaVersion": 5,
+  "source": {
+    "repo": "f4ah6o/winecute",
+    "pullRequest": 16,
+    "runId": 51926083870,
+    "runNumber": 91,
+    "jobId": 160544271570,
+    "artifactId": 17904576103,
+    "artifactName": "chromium-execute-integrated-abcd-artifacts",
+    "commitSha": "92f09b961eeb2db21297c2ab177b806ce20fbe50",
+    "generatedAt": "2026-12-26T09:24:19.755Z",
+    "browser": "Google Chrome 158.0.8127.88"
+  },
+  "pinnedDependencies": {
+    "win32MbtCommit": "2f4ce53fb09857140927a894916f03593121e61c",
+    "executePinnedSha": "ec784aa5e7c993f341788901a544722d76882db2",
+    "executePatchTag": "win32-mbt-muldiv-v5"
+  },
+  "artifactHashes": {
+    "win32WasmSha256": "e0af7944bcee1ffc4c02fb76ed7d129cb21cba186a234fea3c1f8921b2bc3b9b",
+    "win32CapabilitiesSha256": "0a4e5e3a05c4e12d73a94df21538bc2e294358f001e6d23e3b87423809d58c80",
+    "executePatchSha256": "d5968c3cac9f2769baf191ab2674689bac1f8c068014a7ce5b04ad783cbb80c0",
+    "probeExeSha256": "d46f825ef4bac6a43b01f134610622a19cd39dcfbc78cf95237f19657d604cdd",
+    "processWasmSha256": "a772e9ad0b8b83fbdfc4283064c7f01ccb9d299c716c8af3874249d6acdbbe07"
+  },
+  "gates": {
+    "trialCount": 90,
+    "allPassed": true,
+    "integratedPassEligible": true,
+    "functionalPassed": true,
+    "performanceEligible": true,
+    "diagnosticsStatus": "PASS",
+    "negativeTestsPassed": 17,
+    "negativeTestsTotal": 17,
+    "excludedTrials": []
+  },
+  "hostWineOracles": {
+    "42:100000:a": {
+      "checksum": "0x84e77329",
+      "muldivCalls": 100010
+    },
+    "42:100000:b": {
+      "checksum": "0xdb067b60",
+      "muldivCalls": 100010
+    }
+  },
+  "conditionsN100000": {
+    "cold": {
+      "A0": { "guestMedianMs": 295.08, "guestIqrMs": 46.57, "wallMedianMs": 704.10, "otherAssetsExclPulmuBytes": 14978415, "fixtureCalls": null },
+      "A":  { "guestMedianMs": 290.07, "guestIqrMs": 19.87, "wallMedianMs": 701.29, "otherAssetsExclPulmuBytes": 14988845, "fixtureCalls": 0 },
+      "B":  { "guestMedianMs": 278.38, "guestIqrMs": 9.64,  "wallMedianMs": 709.33, "otherAssetsExclPulmuBytes": 13964296, "fixtureCalls": 0 },
+      "C":  { "guestMedianMs": 355.68, "guestIqrMs": 10.97, "wallMedianMs": 808.27, "otherAssetsExclPulmuBytes": 14994362, "fixtureCalls": 100010 },
+      "D":  { "guestMedianMs": 356.91, "guestIqrMs": 32.19, "wallMedianMs": 793.31, "otherAssetsExclPulmuBytes": 13969813, "fixtureCalls": 100010 },
+      "E":  { "guestMedianMs": 357.68, "guestIqrMs": 18.34, "wallMedianMs": 793.28, "otherAssetsExclPulmuBytes": 14994362, "fixtureCalls": 100010 },
+      "F":  { "guestMedianMs": 344.32, "guestIqrMs": 4.12,  "wallMedianMs": 804.19, "otherAssetsExclPulmuBytes": 13969813, "fixtureCalls": 100010 },
+      "G":  { "guestMedianMs": 309.57, "guestIqrMs": 30.63, "wallMedianMs": 801.28, "otherAssetsExclPulmuBytes": 14994362, "fixtureCalls": 100010 },
+      "H":  { "guestMedianMs": 307.19, "guestIqrMs": 97.01, "wallMedianMs": 796.52, "otherAssetsExclPulmuBytes": 13969813, "fixtureCalls": 100010 }
+    },
+    "warm": {
+      "A0": { "guestMedianMs": 275.20, "guestIqrMs": 19.65, "wallMedianMs": 666.54, "otherAssetsExclPulmuBytes": 0, "fixtureCalls": null },
+      "A":  { "guestMedianMs": 273.47, "guestIqrMs": 13.38, "wallMedianMs": 659.80, "otherAssetsExclPulmuBytes": 0, "fixtureCalls": 0 },
+      "B":  { "guestMedianMs": 287.99, "guestIqrMs": 6.89,  "wallMedianMs": 669.84, "otherAssetsExclPulmuBytes": 0, "fixtureCalls": 0 },
+      "C":  { "guestMedianMs": 289.45, "guestIqrMs": 6.77,  "wallMedianMs": 658.85, "otherAssetsExclPulmuBytes": 0, "fixtureCalls": 100010 },
+      "D":  { "guestMedianMs": 296.24, "guestIqrMs": 8.94,  "wallMedianMs": 662.98, "otherAssetsExclPulmuBytes": 0, "fixtureCalls": 100010 },
+      "E":  { "guestMedianMs": 289.27, "guestIqrMs": 10.11, "wallMedianMs": 652.66, "otherAssetsExclPulmuBytes": 0, "fixtureCalls": 100010 },
+      "F":  { "guestMedianMs": 283.22, "guestIqrMs": 5.07,  "wallMedianMs": 659.52, "otherAssetsExclPulmuBytes": 0, "fixtureCalls": 100010 },
+      "G":  { "guestMedianMs": 224.19, "guestIqrMs": 14.90, "wallMedianMs": 650.36, "otherAssetsExclPulmuBytes": 0, "fixtureCalls": 100010 },
+      "H":  { "guestMedianMs": 256.70, "guestIqrMs": 37.18, "wallMedianMs": 671.38, "otherAssetsExclPulmuBytes": 0, "fixtureCalls": 100010 }
+    }
+  },
+  "pairedEffects": {
+    "transferColdBytes": {
+      "deliveryReductionAtoB_CtoD_EtoF_GtoH": -1024549,
+      "replacementOverheadAtoC_BtoD_AtoE_BtoF_AtoG_BtoH": 5517,
+      "patchOverheadA0toA": 10430
+    },
+    "cold": {
+      "E->G": { "guestMsDelta": -48.11, "guestMsIqr": 42.55, "wallMsDelta": -32.14, "validPairs": 5, "verdict": "VALID" },
+      "F->H": { "guestMsDelta": -22.46, "guestMsIqr": 94.78, "wallMsDelta": -1.83,  "validPairs": 5, "verdict": "VALID" },
+      "C->G": { "guestMsDelta": -56.74, "guestMsIqr": 30.97, "wallMsDelta": -108.13, "validPairs": 5, "verdict": "VALID" },
+      "A->G": { "guestMsDelta": -7.53,  "guestMsIqr": 47.88, "wallMsDelta": 59.98,  "validPairs": 5, "verdict": "VALID" },
+      "B->H": { "guestMsDelta": 20.07,  "guestMsIqr": 117.15, "wallMsDelta": 91.50, "validPairs": 5, "verdict": "VALID" },
+      "A->H": { "guestMsDelta": 21.90,  "wallMsDelta": 93.87, "validPairs": 5, "verdict": "VALID" }
+    },
+    "warm": {
+      "A->G": { "guestMsDelta": -45.63, "guestMsIqr": 5.12,  "wallMsDelta": -11.61, "wallMsIqr": 12.41, "validPairs": 5, "verdict": "VALID" },
+      "B->H": { "guestMsDelta": -28.34, "guestMsIqr": 62.28, "wallMsDelta": 7.01,   "validPairs": 5, "verdict": "VALID" },
+      "E->G": { "guestMsDelta": -68.41, "guestMsIqr": 9.31,  "wallMsDelta": -5.02,  "validPairs": 5, "verdict": "VALID" },
+      "F->H": { "guestMsDelta": -25.61, "guestMsIqr": 32.11, "wallMsDelta": 2.41,   "validPairs": 5, "verdict": "VALID" },
+      "C->G": { "guestMsDelta": -60.71, "guestMsIqr": 26.54, "wallMsDelta": -8.50,  "validPairs": 5, "verdict": "VALID" },
+      "A->H": { "guestMsDelta": -18.14, "guestMsIqr": 47.95, "wallMsDelta": 19.32,  "validPairs": 5, "verdict": "VALID" }
+    }
+  },
+  "nSweepWarm": {
+    "A": {
+      "0":      { "guestMedianMs": 189.97, "guestIqrMs": 8.32,  "wallMedianMs": 556.11, "loopOverZeroMs": 0,      "nsPerCall": null },
+      "1000":   { "guestMedianMs": 200.64, "guestIqrMs": 12.79, "wallMedianMs": 567.32, "loopOverZeroMs": 10.68,  "nsPerCall": 10675.00 },
+      "10000":  { "guestMedianMs": 277.50, "guestIqrMs": 17.97, "wallMedianMs": 659.04, "loopOverZeroMs": 87.54,  "nsPerCall": 8753.50 },
+      "100000": { "guestMedianMs": 277.58, "guestIqrMs": 22.56, "wallMedianMs": 677.66, "loopOverZeroMs": 87.62,  "nsPerCall": 876.15 },
+      "500000": { "guestMedianMs": 420.88, "guestIqrMs": 66.53, "wallMedianMs": 855.75, "loopOverZeroMs": 230.91, "nsPerCall": 461.82 }
+    },
+    "C": {
+      "0":      { "guestMedianMs": 189.65, "guestIqrMs": 8.56,  "wallMedianMs": 560.17, "loopOverZeroMs": 0,      "nsPerCall": null },
+      "1000":   { "guestMedianMs": 199.93, "guestIqrMs": 9.70,  "wallMedianMs": 565.66, "loopOverZeroMs": 10.28,  "nsPerCall": 10280.00 },
+      "10000":  { "guestMedianMs": 269.59, "guestIqrMs": 10.20, "wallMedianMs": 678.32, "loopOverZeroMs": 79.94,  "nsPerCall": 7994.00 },
+      "100000": { "guestMedianMs": 299.73, "guestIqrMs": 10.03, "wallMedianMs": 679.35, "loopOverZeroMs": 110.08, "nsPerCall": 1100.80 },
+      "500000": { "guestMedianMs": 520.41, "guestIqrMs": 21.37, "wallMedianMs": 891.78, "loopOverZeroMs": 330.77, "nsPerCall": 661.53 }
+    },
+    "E": {
+      "0":      { "guestMedianMs": 192.08, "guestIqrMs": 10.56, "wallMedianMs": 557.64, "loopOverZeroMs": 0,      "nsPerCall": null },
+      "1000":   { "guestMedianMs": 194.68, "guestIqrMs": 7.88,  "wallMedianMs": 567.86, "loopOverZeroMs": 2.61,   "nsPerCall": 2605.00 },
+      "10000":  { "guestMedianMs": 247.12, "guestIqrMs": 19.49, "wallMedianMs": 668.27, "loopOverZeroMs": 55.05,  "nsPerCall": 5504.50 },
+      "100000": { "guestMedianMs": 293.35, "guestIqrMs": 18.43, "wallMedianMs": 687.38, "loopOverZeroMs": 101.28, "nsPerCall": 1012.75 },
+      "500000": { "guestMedianMs": 498.14, "guestIqrMs": 23.72, "wallMedianMs": 880.51, "loopOverZeroMs": 306.07, "nsPerCall": 612.13 }
+    },
+    "G": {
+      "0":      { "guestMedianMs": 188.98, "guestIqrMs": 8.97,  "wallMedianMs": 567.02, "loopOverZeroMs": 0,      "nsPerCall": null },
+      "1000":   { "guestMedianMs": 190.91, "guestIqrMs": 14.36, "wallMedianMs": 563.81, "loopOverZeroMs": 1.94,   "nsPerCall": 1935.00 },
+      "10000":  { "guestMedianMs": 239.21, "guestIqrMs": 5.08,  "wallMedianMs": 664.00, "loopOverZeroMs": 50.24,  "nsPerCall": 5023.50 },
+      "100000": { "guestMedianMs": 224.55, "guestIqrMs": 39.77, "wallMedianMs": 671.02, "loopOverZeroMs": 35.58,  "nsPerCall": 355.75 },
+      "500000": { "guestMedianMs": 269.26, "guestIqrMs": 2.91,  "wallMedianMs": 671.20, "loopOverZeroMs": 80.28,  "nsPerCall": 160.56 }
+    }
+  },
+  "negativeTests": {
+    "passed": 17,
+    "total": 17,
+    "observerVerification": {
+      "trapPositiveControlTargetInt3Observed": 100010,
+      "nontrapTargetInt3Observed": 0,
+      "nontrapUnrelatedInt3Observed": 360,
+      "nontrapKwemuEntryFallbacks": 0,
+      "nontrapPrologueHexUnchanged": "554889e5b8ffffff",
+      "trapPrologueHexPatched": "ccc389e5b8ffffff"
+    }
+  }
+}
