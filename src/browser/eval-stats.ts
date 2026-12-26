@@ -165,8 +165,8 @@ export interface TrialStatsInput {
   perfVerdict: "VALID" | "INVALID";
   perfInvalidReasons?: string[];
   checksum: string | null;
-  fixtureMulDivCalls: number;
-  internalMulDivCalls: number;
+  fixtureMulDivCalls: number | null;
+  internalMulDivCalls: number | null;
   deliveryPrepMs: number | null;
   firstResponseMs: number | null;
   guestDurationMs: number | null;
@@ -399,13 +399,13 @@ export const STANDARD_EFFECT_PAIRS: ReadonlyArray<EffectPairSpec> = [
     fromCondition: "E_upstream_execute_plus_win32_mbt_direct",
     toCondition: "G_upstream_execute_plus_win32_mbt_nontrap",
     effectKind: "nontrap_vs_int3",
-    note: "Non-trap dispatch vs INT3 direct fastpath (isolates INT3 trap overhead, standard delivery)",
+    note: "Total difference between kwemu-entry dispatch (G) and INT3-direct-Wasm (E) under standard delivery (includes dispatch path, JIT/tiering, and INT3 trap differences; does not isolate INT3 alone)",
   },
   {
     fromCondition: "F_winecute_delivery_plus_win32_mbt_direct",
     toCondition: "H_winecute_delivery_plus_win32_mbt_nontrap",
     effectKind: "nontrap_vs_int3",
-    note: "Non-trap dispatch vs INT3 direct fastpath (isolates INT3 trap overhead, specialized delivery)",
+    note: "Total difference between kwemu-entry dispatch (H) and INT3-direct-Wasm (F) under specialized delivery (includes dispatch path, JIT/tiering, and INT3 trap differences; does not isolate INT3 alone)",
   },
   {
     fromCondition: "C_upstream_execute_plus_win32_mbt",

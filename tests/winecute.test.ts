@@ -1495,3 +1495,168 @@ test("Round 5 PR A: CLI reaggregate re-computes paired stats from legacy schemaV
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("Round 6 Section 3: mode-independent INT3 observer, zero coercion of missing telemetry, and prologue integrity", () => {
+  const oracle: ReferenceOracle = {
+    inputKey: "42:100000:a",
+    seed: 42,
+    iterations: 100000,
+    branch: "a",
+    exitCode: 0,
+    checksum: "0xdeadbeef",
+    muldivCalls: 100000,
+    doneMarkerSeen: true,
+    wineBin: "wine",
+    peSha256: "abc",
+  };
+  const goodStdout = [
+    "WINECUTE_PROBE_START TRIAL_ID=t_g SEED=42 ITERATIONS=100000 BRANCH=a",
+    "MULDIV_CALLS=100000",
+    "CHECKSUM=0xDEADBEEF",
+    "WINECUTE_PROBE_DONE",
+  ].join("\n");
+
+  const validNonTrapBase = {
+    trialId: "t_g",
+    condition: "G_upstream_execute_plus_win32_mbt_nontrap",
+    cacheState: "cold" as const,
+    branch: "a" as const,
+    trialIndex: 1,
+    exitCode: 0,
+    timedOut: false,
+    workerErrors: [],
+    stdout: goodStdout,
+    failure: null,
+    firstResponseMs: 12.3,
+    serverTransfer: {
+      requests: 5,
+      okCount: 5,
+      notFoundCount: 0,
+      bytesSent: 1000,
+      filesServed: ["/assets/kernelbase.dll"],
+      filesNotFound: [],
+      fallbackToFullCount: 0,
+    },
+    muldivWasmCalls: 100000,
+    expectedMuldivWasmCalls: 100000,
+    internalMulDivCalls: 0,
+    hookBound: true,
+    expectHookBound: true,
+    expectNonTrap: true,
+    observerArmed: true,
+    targetInt3Observed: 0,
+    unrelatedInt3Observed: 3,
+    kwemuEntryFallbacks: 0,
+    int3Traps: 0,
+    nonTrapCalls: 100000,
+    entryByteBefore: 0x48,
+    entryByteAfterBind: 0x48,
+    entryByteAfterRun: 0x48,
+    entryPrologueBeforeHex: "4883ec284c8bc248",
+    entryPrologueAfterBindHex: "4883ec284c8bc248",
+    entryPrologueAfterRunHex: "4883ec284c8bc248",
+    staleBindingDetected: false,
+    schemaVersion: 5,
+  };
+
+  // 1. Valid kwemu_entry trial with armed observer, 0 target INT3 (even with unrelated INT3=3), matching prologue passes
+  assert.equal(judgeNormalTrial(validNonTrapBase, oracle).ok, true);
+
+  // 2. Missing/null targetInt3Observed or unarmed observer MUST fail (never coerced to 0)
+  const missingObs = judgeNormalTrial(
+    { ...validNonTrapBase, observerArmed: false, targetInt3Observed: null },
+    oracle,
+  );
+  assert.equal(missingObs.ok, false);
+  assert.ok(missingObs.reasons.includes("OBSERVER_NOT_ARMED"));
+  assert.ok(missingObs.reasons.includes("MISSING_TARGET_INT3_OBSERVATION"));
+
+  // 3. Even 1 target INT3 event in G/H MUST fail
+  const oneTargetInt3 = judgeNormalTrial({ ...validNonTrapBase, targetInt3Observed: 1 }, oracle);
+  assert.equal(oneTargetInt3.ok, false);
+  assert.ok(oneTargetInt3.reasons.includes("UNEXPECTED_TARGET_INT3_IN_KWEMU_ENTRY:1"));
+
+  // 4. Non-0xCC byte mutation in G/H MUST fail
+  const mutatedByte = judgeNormalTrial(
+    { ...validNonTrapBase, entryByteBefore: 0x48, entryByteAfterBind: 0x90, entryByteAfterRun: 0x90 },
+    oracle,
+  );
+  assert.equal(mutatedByte.ok, false);
+  assert.ok(mutatedByte.reasons.some((r) => r.startsWith("ENTRY_BYTE_MUTATED_IN_KWEMU_ENTRY")));
+
+  // 5. Post-run entryByteAfterRun === -1 or null MUST fail
+  const badAfterRun = judgeNormalTrial({ ...validNonTrapBase, entryByteAfterRun: -1 }, oracle);
+  assert.equal(badAfterRun.ok, false);
+  assert.ok(badAfterRun.reasons.some((r) => r.startsWith("INVALID_ENTRY_BYTE_AFTER_RUN")));
+
+  // 6. Prologue mutation (bytes 1..7 changed even if byte 0 unchanged) MUST fail
+  const mutatedPrologue = judgeNormalTrial(
+    { ...validNonTrapBase, entryPrologueAfterRunHex: "489090904c8bc248" },
+    oracle,
+  );
+  assert.equal(mutatedPrologue.ok, false);
+  assert.ok(mutatedPrologue.reasons.some((r) => r.startsWith("ENTRY_PROLOGUE_MUTATED_IN_KWEMU_ENTRY")));
+
+  // 7. kwemu_entry fallback contamination in G/H MUST fail
+  const fallbackContam = judgeNormalTrial({ ...validNonTrapBase, kwemuEntryFallbacks: 1 }, oracle);
+  assert.equal(fallbackContam.ok, false);
+  assert.ok(fallbackContam.reasons.includes("UNEXPECTED_KWEMU_ENTRY_FALLBACKS:1"));
+
+  // 8. Positive control (C/D/E/F) with 0 observed target INT3 MUST fail
+  const posCtrlFail = judgeNormalTrial(
+    {
+      ...validNonTrapBase,
+      condition: "E_upstream_execute_plus_win32_mbt_direct",
+      expectNonTrap: false,
+      expectInt3PositiveControl: true,
+      targetInt3Observed: 0,
+    },
+    oracle,
+  );
+  assert.equal(posCtrlFail.ok, false);
+  assert.ok(posCtrlFail.reasons.some((r) => r.startsWith("POSITIVE_CONTROL_INT3_MISMATCH")));
+
+  // 9. Legacy schema (< 5) cannot pass non-trap verification
+  const legacyFail = judgeNormalTrial({ ...validNonTrapBase, schemaVersion: 4 }, oracle);
+  assert.equal(legacyFail.ok, false);
+  assert.ok(legacyFail.reasons.some((r) => r.startsWith("LEGACY_SCHEMA_NOT_OBSERVED")));
+
+  // 10. Negative test judge MUST NOT coerce undefined/null counters to 0
+  const negMissing = judgeNegativeTest(
+    {
+      name: "win32_nontrap_precommit_fault_zero_delegations",
+      expectSuccess: false,
+      expectedPhase: "guest_exec",
+      expectedGuestExitCodeNonZero: true,
+      expectedExactCommitted: 0,
+      expectedExactDelegated: 0,
+      requireObserverArmed: true,
+      expectedExactTargetInt3Observed: 0,
+      expectedExactInt3Traps: 0,
+      expectedExactNonTrapCalls: 0,
+      forbidInt3EntryByte: true,
+      requireHookBound: true,
+    },
+    {
+      trialId: "neg_missing",
+      trialOk: false,
+      exitCode: 3221225477,
+      stdout: "WINECUTE_FAULT_PROBE_START\n",
+      failure: { phase: "guest_exec", errorCode: "GUEST_NON_ZERO_EXIT", targetUrl: null, httpStatus: null, message: "fault" },
+      serverNotFoundUrls: [],
+      server200Urls: [],
+      hookBound: true,
+      // All counters/bytes intentionally omitted -> MUST fail with MISSING_* (never coerced to 0)
+    },
+  );
+  assert.equal(negMissing.passed, false);
+  assert.ok(negMissing.reasons.includes("MISSING_COMMITTED_MULDIV_CALLS"));
+  assert.ok(negMissing.reasons.includes("MISSING_DELEGATED_MULDIV_CALLS"));
+  assert.ok(negMissing.reasons.includes("OBSERVER_NOT_ARMED"));
+  assert.ok(negMissing.reasons.includes("MISSING_TARGET_INT3_OBSERVATION"));
+  assert.ok(negMissing.reasons.includes("MISSING_INT3_TRAPS_OBSERVATION"));
+  assert.ok(negMissing.reasons.includes("MISSING_NONTRAP_CALLS_OBSERVATION"));
+  assert.ok(negMissing.reasons.includes("MISSING_ENTRY_BYTE_BEFORE"));
+  assert.ok(negMissing.reasons.includes("MISSING_ENTRY_BYTE_AFTER_BIND"));
+  assert.ok(negMissing.reasons.includes("MISSING_ENTRY_BYTE_AFTER_RUN"));
+});

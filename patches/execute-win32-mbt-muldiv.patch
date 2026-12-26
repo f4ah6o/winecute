@@ -5,33 +5,36 @@ diff --git a/lib/kwemu/patches/0044-amd64-builtin-leaves.patch b/lib/kwemu/patch
  --- a/src/x64/tier.zig
  +++ b/src/x64/tier.zig
 -@@ -548,2 +548,57 @@ export fn pulmu_ready_code(cpu_addr: u64, va: u64, len: u64) u64 {
-+@@ -548,2 +548,89 @@ export fn pulmu_ready_code(cpu_addr: u64, va: u64, len: u64) u64 {
++@@ -548,2 +548,92 @@ export fn pulmu_ready_code(cpu_addr: u64, va: u64, len: u64) u64 {
   }
  +// The embedding records the exact MOVABS/JMP stubs it linked and loaded.
  +// Only accept a warm, executable translation of both the stub and the
-@@ -59,13 +59,55 @@ index 7fed026f..4545335e 100644
+@@ -59,13 +59,58 @@ index 7fed026f..4545335e 100644
  +    return true;
  +}
  +
 ++extern fn win32_mbt_nontrap_muldiv_pc() u64;
 ++extern fn win32_mbt_nontrap_read_ret(sp: u64, out_ret: *u64) u32;
 ++extern fn win32_mbt_nontrap_muldiv_call(a: u32, b: u32, c_arg: u32, ret_addr: u64) u32;
+++extern fn win32_mbt_kwemu_entry_record_fallback() void;
 ++
-++fn enterWin32MbtMulDivNonTrap(s: c.St, pc: u64) bool {
-++    if (s.r.interrupt_shadow != 0 or s.r.rflags & 0x40100 != 0) return false;
-++    _ = s.m.execHostOf(pc) catch return false;
+++fn enterWin32MbtMulDivKwemuEntry(s: c.St, pc: u64) bool {
+++    if (s.r.interrupt_shadow != 0 or s.r.rflags & 0x40100 != 0) { win32_mbt_kwemu_entry_record_fallback(); return false; }
+++    _ = s.m.execHostOf(pc) catch { win32_mbt_kwemu_entry_record_fallback(); return false; };
 ++    const sp = s.r.gpr[c.RSP];
 ++    var target: u64 = 0;
 ++    if (sp >> 47 == 0 and sp & 7 == 0) {
 ++        if (s.m.readFast(sp, 8)) |host| {
 ++            target = Cpu.hostRead(u64, host);
 ++        } else if (win32_mbt_nontrap_read_ret(sp, &target) == 0) {
+++            win32_mbt_kwemu_entry_record_fallback();
 ++            return false;
 ++        }
 ++    } else if (win32_mbt_nontrap_read_ret(sp, &target) == 0) {
+++        win32_mbt_kwemu_entry_record_fallback();
 ++        return false;
 ++    }
-++    if (!c.validBranchTarget(s.r, target)) return false;
+++    if (!c.validBranchTarget(s.r, target)) { win32_mbt_kwemu_entry_record_fallback(); return false; }
 ++    c.beginInstruction(s);
 ++    const res = win32_mbt_nontrap_muldiv_call(
 ++        @truncate(s.r.gpr[1]),
@@ -47,16 +50,16 @@ diff --git a/lib/kwemu/patches/0044-amd64-builtin-leaves.patch b/lib/kwemu/patch
 ++
   const requested = std.math.maxInt(u32);
 -@@ -926,2 +981,3 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
-+@@ -926,2 +1013,4 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
++@@ -926,2 +1016,4 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
       defer pins.release();
  +    const leaves = if (pulmu and shared_threshold != 0) builtin_leaf_context() else null;
 ++    const nontrap_muldiv_pc: u64 = if (pulmu) win32_mbt_nontrap_muldiv_pc() else 0;
       const functions = if (pulmu and shared_threshold != 0) pulmu_context() else null;
 -@@ -939,2 +995,14 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
-+@@ -939,2 +1028,23 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
++@@ -939,2 +1031,23 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
           const key = pc_va | (@as(u64, @intFromBool(regs.is_compat != 0)) << 63);
 ++        if (pulmu and nontrap_muldiv_pc != 0 and regs.is_compat == 0 and pc_va == nontrap_muldiv_pc) {
-++            if (left >= 1 and enterWin32MbtMulDivNonTrap(s, pc_va)) {
+++            if (left >= 1 and enterWin32MbtMulDivKwemuEntry(s, pc_va)) {
 ++                left_region = false;
 ++                left -= 1;
 ++                if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .compiled, pc_va);
@@ -70,12 +73,14 @@ diff --git a/lib/kwemu/patches/0044-amd64-builtin-leaves.patch b/lib/kwemu/patch
 diff --git a/lib/process/core.c b/lib/process/core.c
 --- a/lib/process/core.c
 +++ b/lib/process/core.c
-@@ -169,6 +169,22 @@ EXPORT("bindNativeDxgkFeaturePC") void bind_native_dxgk_feature_pc(uint64_t pc)
+@@ -169,6 +169,28 @@ EXPORT("bindNativeDxgkFeaturePC") void bind_native_dxgk_feature_pc(uint64_t pc)
      if (!native_dxgk_feature_pc) native_dxgk_feature_pc=pc;
  }
  
 +static uint64_t win32_mbt_muldiv_pc;
 +static uint64_t win32_mbt_nontrap_pc;
++static uint64_t win32_mbt_observed_muldiv_pc;
++static uint32_t win32_mbt_observer_armed;
 +static uint64_t win32_mbt_fixture_start;
 +static uint64_t win32_mbt_fixture_end;
 +static uint32_t win32_mbt_muldiv_direct_mode;
@@ -85,7 +90,10 @@ diff --git a/lib/process/core.c b/lib/process/core.c
 +static uint32_t win32_mbt_muldiv_fixture_calls;
 +static uint32_t win32_mbt_muldiv_internal_calls;
 +static uint32_t win32_mbt_muldiv_int3_traps;
++static uint32_t win32_mbt_target_int3_observed;
++static uint32_t win32_mbt_unrelated_int3_observed;
 +static uint32_t win32_mbt_muldiv_nontrap_calls;
++static uint32_t win32_mbt_kwemu_entry_fallbacks;
 +__attribute__((import_module("browser"),import_name("win32MbtMulDiv")))
 +extern int32_t win32_mbt_muldiv_call(int32_t a,int32_t b,int32_t c,uint32_t from_fixture);
 +__attribute__((import_module("browser"),import_name("win32MbtMulDivDirect")))
@@ -93,13 +101,22 @@ diff --git a/lib/process/core.c b/lib/process/core.c
  __attribute__((import_module("browser"),import_name("wow64Module")))
  extern unsigned wow64_module(unsigned op,unsigned handle,unsigned value,unsigned size);
  __attribute__((import_module("browser"),import_name("processRequest")))
-@@ -488,6 +504,104 @@ static uint64_t stack_argument(unsigned offset) {
+@@ -488,6 +510,130 @@ static uint64_t stack_argument(unsigned offset) {
          value |= (uint64_t)*translate(regs.gpr[4]+offset+i,READ) << (8*i);
      return value;
  }
 +EXPORT("readGuestByte") int32_t read_guest_byte(uint64_t va) {
 +    uint8_t *p = translate(va, READ);
 +    return p ? (int32_t)(*p) : -1;
++}
++EXPORT("armWin32MbtMulDivObserver") uint32_t arm_win32_mbt_muldiv_observer(uint64_t pc) {
++    if (!pc) return 0u;
++    /* Mode-independent observer: never writes guest memory. */
++    win32_mbt_observed_muldiv_pc = pc;
++    win32_mbt_observer_armed = 1u;
++    win32_mbt_target_int3_observed = 0u;
++    win32_mbt_unrelated_int3_observed = 0u;
++    return 1u;
 +}
 +EXPORT("bindWin32MbtMulDivPC") uint32_t bind_win32_mbt_muldiv_pc(uint64_t pc,uint64_t fixture_start,uint64_t fixture_end) {
 +    if (!pc || win32_mbt_muldiv_pc || win32_mbt_nontrap_pc) return 0u;
@@ -118,6 +135,7 @@ diff --git a/lib/process/core.c b/lib/process/core.c
 +    win32_mbt_muldiv_internal_calls = 0u;
 +    win32_mbt_muldiv_int3_traps = 0u;
 +    win32_mbt_muldiv_nontrap_calls = 0u;
++    win32_mbt_kwemu_entry_fallbacks = 0u;
 +    return 1u;
 +}
 +EXPORT("bindWin32MbtMulDivNonTrapPC") uint32_t bind_win32_mbt_muldiv_nontrap_pc(uint64_t pc,uint64_t fixture_start,uint64_t fixture_end) {
@@ -136,10 +154,14 @@ diff --git a/lib/process/core.c b/lib/process/core.c
 +    win32_mbt_muldiv_internal_calls = 0u;
 +    win32_mbt_muldiv_int3_traps = 0u;
 +    win32_mbt_muldiv_nontrap_calls = 0u;
++    win32_mbt_kwemu_entry_fallbacks = 0u;
 +    return 1u;
 +}
 +uint64_t win32_mbt_nontrap_muldiv_pc(void) {
 +    return win32_mbt_nontrap_pc;
++}
++void win32_mbt_kwemu_entry_record_fallback(void) {
++    win32_mbt_kwemu_entry_fallbacks++;
 +}
 +uint32_t win32_mbt_nontrap_read_ret(uint64_t sp, uint64_t *out_ret) {
 +    uint64_t ret_addr = 0;
@@ -174,6 +196,18 @@ diff --git a/lib/process/core.c b/lib/process/core.c
 +EXPORT("setWin32MbtMulDivDirectMode") void set_win32_mbt_muldiv_direct_mode(uint32_t enabled) {
 +    win32_mbt_muldiv_direct_mode = enabled ? 1u : 0u;
 +}
++EXPORT("getWin32MbtObserverArmed") uint32_t get_win32_mbt_observer_armed(void) {
++    return win32_mbt_observer_armed;
++}
++EXPORT("getWin32MbtTargetInt3Observed") int32_t get_win32_mbt_target_int3_observed(void) {
++    return win32_mbt_observer_armed ? (int32_t)win32_mbt_target_int3_observed : -1;
++}
++EXPORT("getWin32MbtUnrelatedInt3Observed") int32_t get_win32_mbt_unrelated_int3_observed(void) {
++    return win32_mbt_observer_armed ? (int32_t)win32_mbt_unrelated_int3_observed : -1;
++}
++EXPORT("getWin32MbtKwemuEntryFallbacks") uint32_t get_win32_mbt_kwemu_entry_fallbacks(void) {
++    return win32_mbt_kwemu_entry_fallbacks;
++}
 +EXPORT("getWin32MbtMulDivAttempted") uint32_t get_win32_mbt_muldiv_attempted(void) {
 +    return win32_mbt_muldiv_attempted;
 +}
@@ -198,11 +232,18 @@ diff --git a/lib/process/core.c b/lib/process/core.c
  WINE_IMPORT("_cputs") int wine_cputs(const char *);
  WINE_IMPORT("strchr") char *wine_strchr(const char *, int);
  WINE_IMPORT("RtlNtStatusToDosErrorNoTeb") uint32_t wine_error(uint32_t);
-@@ -4010,7 +4124,56 @@
+@@ -4010,7 +4156,63 @@
      if (regs.is_compat && breakpoint_opcode==0xcc && active->wow_leaf_gate) {
          const uint64_t cleanup=regs.rip-1-active->wow_leaf_gate;
          if (cleanup<=20 && !(cleanup&3)) return wow64_leaf_call((unsigned)cleanup);
      }
++    if (!regs.is_compat && breakpoint_opcode==0xcc && win32_mbt_observer_armed && win32_mbt_observed_muldiv_pc) {
++        if (regs.rip - 1 == win32_mbt_observed_muldiv_pc) {
++            win32_mbt_target_int3_observed++;
++        } else {
++            win32_mbt_unrelated_int3_observed++;
++        }
++    }
 +    if (!regs.is_compat && breakpoint_opcode==0xcc && win32_mbt_muldiv_pc &&
 +        regs.rip - 1 == win32_mbt_muldiv_pc) {
 +        win32_mbt_muldiv_int3_traps++;
@@ -258,14 +299,20 @@ diff --git a/lib/process/core.c b/lib/process/core.c
 diff --git a/lib/browser/run.js b/lib/browser/run.js
 --- a/lib/browser/run.js
 +++ b/lib/browser/run.js
-@@ -12,6 +12,36 @@ function isMappingLockedRPC(op) {
+@@ -12,6 +12,46 @@ function isMappingLockedRPC(op) {
  function runExecutable(module, file, write, options = {}) {
    const PAGE = 4096;
    let messageReply, networkReply;
 +  let win32MbtMulDivFn = null;
 +  const win32MbtDirectMode = options.win32MbtMulDivDirect === true;
 +  const win32MbtNonTrapMode = options.win32MbtMulDivNonTrap === true;
++  const win32MbtDispatchMode = options.win32MbtMulDiv !== true ? 'off' : (win32MbtNonTrapMode ? 'kwemu_entry' : (win32MbtDirectMode ? 'int3_direct' : 'int3_js'));
 +  const win32MbtStats = {
++    dispatchMode: win32MbtDispatchMode,
++    observerArmed: false,
++    targetInt3Observed: null,
++    unrelatedInt3Observed: null,
++    kwemuEntryFallbacks: null,
 +    fixtureMulDivCalls: 0,
 +    internalMulDivCalls: 0,
 +    attempted: 0,
@@ -273,12 +320,16 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
 +    committed: 0,
 +    failed: 0,
 +    delegated: 0,
-+    int3Traps: 0,
-+    nonTrapCalls: 0,
++    int3Traps: null,
++    nonTrapCalls: null,
 +    nonTrapMode: false,
-+    entryByteBefore: -1,
-+    entryByteAfterBind: -1,
-+    entryByteAfterRun: -1,
++    entryByteBefore: null,
++    entryByteAfterBind: null,
++    entryByteAfterRun: null,
++    entryPrologueBeforeHex: null,
++    entryPrologueAfterBindHex: null,
++    entryPrologueAfterRunHex: null,
++    staleBindingDetected: false,
 +    hookBound: false,
 +  };
 +  let win32MbtMainStart = 0n, win32MbtMainEnd = 0n, win32MbtMulDivVa = 0n;
@@ -295,7 +346,7 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
    // ws2_32 uses one pointer-width-independent request on both architectures.
    // The desktop receives only copied bytes and an isolated reply buffer.
    function guestNetwork(action, ptr) {
-@@ -4246,7 +4276,26 @@
+@@ -4246,7 +4286,26 @@
        copyGuestBytes(va,pixels);
        options.surface.present(hwnd >>> 0,pixels,overlay);
      },
@@ -322,50 +373,87 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
      loadLocaleNls() {
        if (!localeDataPath) return 0n;
        const file = readLibrary(localeDataPath);
-@@ -5038,5 +5087,6 @@
+@@ -5038,5 +5097,6 @@
      } finally { imageFile=null; }
      check(va, 'Invalid or unsupported image sections');
 +    if (!dll && !win32MbtMainEnd) { win32MbtMainStart = va; win32MbtMainEnd = va + BigInt(size); }
      function span(r, len) { check(r > 0 && r+len <= size, 'Invalid image RVA'); return r; }
      const read = (r,width) => core.gather(va,BigInt(span(r,width)),width);
      const u32 = r => Number(read(r,4)), u16 = r => Number(read(r,2));
-@@ -5088,5 +5138,6 @@
+@@ -5088,5 +5148,6 @@
        const ft=funcs ? span(u32(exp+28),funcs*4) : 0;
        const nativeNtdll = dll && path.split(/[\\/]/).at(-1).toLowerCase()==='ntdll.dll';
-+      const win32MbtKernelbase = dll && !!win32MbtMulDivFn && path.split(/[\\/]/).at(-1).toLowerCase()==='kernelbase.dll';
++      const win32MbtKernelbase = dll && path.split(/[\\/]/).at(-1).toLowerCase()==='kernelbase.dll';
        // Only Wine's exact AMD64 stub ABI carries its private HWND selectors.
        // In particular, a native Windows win32u.dll is not a Wine service source.
        const win32u = dll && path.split(/[\\/]/).at(-1).toLowerCase()==='win32u.dll';
-@@ -5217,7 +5268,25 @@
+@@ -5217,7 +5278,48 @@
                if (label==='RtlInitNlsTables') nativeNlsInit=va+BigInt(target);
                if (label==='RtlResetRtlTranslations') nativeNlsReset=va+BigInt(target);
              }
            }
-+          if (win32MbtKernelbase && label==='MulDiv' && !win32MbtStats.hookBound) {
++          if (win32MbtKernelbase && label==='MulDiv') {
 +            const target=u32(ft+ord*4);
-+            if (target && target+2<=size && (target<exp || target>=exp+exportSize)) {
++            if (target && target+8<=size && (target<exp || target>=exp+exportSize)) {
 +              const mulDivVa = va+BigInt(target);
-+              win32MbtMulDivVa = mulDivVa;
-+              win32MbtStats.entryByteBefore = typeof core.readGuestByte === 'function' ? core.readGuestByte(mulDivVa) : -1;
-+              let bound = 0;
-+              if (win32MbtNonTrapMode && typeof core.bindWin32MbtMulDivNonTrapPC === 'function') {
-+                bound = core.bindWin32MbtMulDivNonTrapPC(mulDivVa, win32MbtMainStart, win32MbtMainEnd);
-+              } else {
-+                bound = core.bindWin32MbtMulDivPC(mulDivVa, win32MbtMainStart, win32MbtMainEnd);
-+                if (bound === 1 && win32MbtDirectMode && typeof core.setWin32MbtMulDivDirectMode === 'function') core.setWin32MbtMulDivDirectMode(1);
++              if (win32MbtMulDivVa && win32MbtMulDivVa !== mulDivVa) {
++                win32MbtStats.staleBindingDetected = true;
++              } else if (!win32MbtMulDivVa) {
++                const readPrologue = (baseVa) => {
++                  if (typeof core.readGuestByte !== 'function') return null;
++                  let hex = '';
++                  for (let pi = 0; pi < 8; pi++) {
++                    const b = core.readGuestByte(baseVa + BigInt(pi));
++                    if (typeof b !== 'number' || b < 0 || b > 255) return null;
++                    hex += b.toString(16).padStart(2, '0');
++                  }
++                  return hex;
++                };
++                win32MbtMulDivVa = mulDivVa;
++                const bBefore = typeof core.readGuestByte === 'function' ? core.readGuestByte(mulDivVa) : -1;
++                win32MbtStats.entryByteBefore = (bBefore >= 0 && bBefore <= 255) ? bBefore : null;
++                win32MbtStats.entryPrologueBeforeHex = readPrologue(mulDivVa);
++                if (typeof core.armWin32MbtMulDivObserver === 'function') {
++                  win32MbtStats.observerArmed = core.armWin32MbtMulDivObserver(mulDivVa) === 1;
++                }
++                let bound = 0;
++                if (win32MbtMulDivFn) {
++                  if (win32MbtNonTrapMode && typeof core.bindWin32MbtMulDivNonTrapPC === 'function') {
++                    bound = core.bindWin32MbtMulDivNonTrapPC(mulDivVa, win32MbtMainStart, win32MbtMainEnd);
++                  } else {
++                    bound = core.bindWin32MbtMulDivPC(mulDivVa, win32MbtMainStart, win32MbtMainEnd);
++                    if (bound === 1 && win32MbtDirectMode && typeof core.setWin32MbtMulDivDirectMode === 'function') core.setWin32MbtMulDivDirectMode(1);
++                  }
++                }
++                const bAfterBind = typeof core.readGuestByte === 'function' ? core.readGuestByte(mulDivVa) : -1;
++                win32MbtStats.entryByteAfterBind = (bAfterBind >= 0 && bAfterBind <= 255) ? bAfterBind : null;
++                win32MbtStats.entryPrologueAfterBindHex = readPrologue(mulDivVa);
++                win32MbtStats.hookBound = bound === 1;
++                win32MbtStats.nonTrapMode = win32MbtNonTrapMode && bound === 1;
 +              }
-+              win32MbtStats.entryByteAfterBind = typeof core.readGuestByte === 'function' ? core.readGuestByte(mulDivVa) : -1;
-+              win32MbtStats.hookBound = bound === 1;
-+              win32MbtStats.nonTrapMode = win32MbtNonTrapMode && bound === 1;
 +            }
 +          }
          }
        }
        // Native ntdll can call its own NT entry directly, without a PE import.
-@@ -5956,6 +6025,25 @@
+@@ -5956,6 +6058,48 @@
      options.execution?.releaseCpuLease?.();
      options.jit?.pulmu?.report(core,true);
      pulmuProcessor?.report?.(true);
++    if (typeof core.getWin32MbtObserverArmed === 'function') {
++      win32MbtStats.observerArmed = (core.getWin32MbtObserverArmed() >>> 0) === 1;
++    }
++    if (typeof core.getWin32MbtTargetInt3Observed === 'function') {
++      const obsTarget = core.getWin32MbtTargetInt3Observed() | 0;
++      win32MbtStats.targetInt3Observed = obsTarget >= 0 ? obsTarget : null;
++    }
++    if (typeof core.getWin32MbtUnrelatedInt3Observed === 'function') {
++      const obsUnrel = core.getWin32MbtUnrelatedInt3Observed() | 0;
++      win32MbtStats.unrelatedInt3Observed = obsUnrel >= 0 ? obsUnrel : null;
++    }
++    if (typeof core.getWin32MbtKwemuEntryFallbacks === 'function') {
++      win32MbtStats.kwemuEntryFallbacks = core.getWin32MbtKwemuEntryFallbacks() >>> 0;
++    }
 +    if (typeof core.getWin32MbtMulDivCommitted === 'function') {
 +      win32MbtStats.committed = core.getWin32MbtMulDivCommitted() >>> 0;
 +    }
@@ -376,7 +464,16 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
 +      win32MbtStats.nonTrapCalls = core.getWin32MbtMulDivNonTrapCalls() >>> 0;
 +    }
 +    if (win32MbtMulDivVa && typeof core.readGuestByte === 'function') {
-+      win32MbtStats.entryByteAfterRun = core.readGuestByte(win32MbtMulDivVa);
++      const bAfterRun = core.readGuestByte(win32MbtMulDivVa);
++      win32MbtStats.entryByteAfterRun = (bAfterRun >= 0 && bAfterRun <= 255) ? bAfterRun : null;
++      let hexRun = '';
++      let okRun = true;
++      for (let pi = 0; pi < 8; pi++) {
++        const b = core.readGuestByte(win32MbtMulDivVa + BigInt(pi));
++        if (typeof b !== 'number' || b < 0 || b > 255) { okRun = false; break; }
++        hexRun += b.toString(16).padStart(2, '0');
++      }
++      win32MbtStats.entryPrologueAfterRunHex = okRun ? hexRun : null;
 +    }
 +    if ((win32MbtDirectMode || win32MbtNonTrapMode) && typeof core.getWin32MbtMulDivAttempted === 'function') {
 +      win32MbtStats.attempted = core.getWin32MbtMulDivAttempted() >>> 0;

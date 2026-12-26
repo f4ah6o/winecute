@@ -158,7 +158,7 @@ jobs:
     timeout-minutes: 55
     env:
       EXECUTE_PINNED_SHA: ec784aa5e7c993f341788901a544722d76882db2
-      EXECUTE_PATCH_TAG: win32-mbt-muldiv-v4
+      EXECUTE_PATCH_TAG: win32-mbt-muldiv-v5
     steps:
       - uses: actions/checkout@v4
 
