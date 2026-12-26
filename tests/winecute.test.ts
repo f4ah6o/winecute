@@ -1127,3 +1127,55 @@ test("Round 4 PR B: single-call +1 perturb Wasm, independent checksum, and pre-l
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("Round 4 PR C: experimental direct Wasm-to-Wasm fastpath is strictly opt-in in /run-config.json", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "winecute-r4c-optin-"));
+  try {
+    const execOut = path.join(tmp, "exec");
+    mkdirSync(path.join(execOut, "assets"), { recursive: true });
+    writeFileSync(path.join(execOut, "process-group.js"), "export function runProcessGroup() {}");
+    const pePath = path.join(tmp, "probe.exe");
+    const helperPath = path.join(tmp, "probe_helper.dll");
+    writeFileSync(pePath, buildSyntheticPe64());
+    writeFileSync(helperPath, "HELPER");
+
+    const srvDefault = await startDeliveryServer({
+      mode: "full",
+      executeOutDir: execOut,
+      probeExePath: pePath,
+      probeHelperDllPath: helperPath,
+      enableWin32MbtMulDivDirect: true, // must stay false when enableWin32MbtMulDiv is false
+    });
+    try {
+      const cfg = (await (await fetch(`${srvDefault.baseUrl}/run-config.json`)).json()) as {
+        enableWin32MbtMulDiv: boolean;
+        enableWin32MbtMulDivDirect: boolean;
+      };
+      assert.equal(cfg.enableWin32MbtMulDiv, false);
+      assert.equal(cfg.enableWin32MbtMulDivDirect, false);
+    } finally {
+      await srvDefault.close();
+    }
+
+    const srvDirect = await startDeliveryServer({
+      mode: "full",
+      executeOutDir: execOut,
+      probeExePath: pePath,
+      probeHelperDllPath: helperPath,
+      enableWin32MbtMulDiv: true,
+      enableWin32MbtMulDivDirect: true,
+    });
+    try {
+      const cfg = (await (await fetch(`${srvDirect.baseUrl}/run-config.json`)).json()) as {
+        enableWin32MbtMulDiv: boolean;
+        enableWin32MbtMulDivDirect: boolean;
+      };
+      assert.equal(cfg.enableWin32MbtMulDiv, true);
+      assert.equal(cfg.enableWin32MbtMulDivDirect, true);
+    } finally {
+      await srvDirect.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

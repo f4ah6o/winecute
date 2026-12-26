@@ -50,7 +50,11 @@ interface CdpWebSocketCtor {
   new (url: string): CdpWebSocket;
 }
 
-export type ExecuteVariant = "unmodified" | "patched_hook_disabled" | "patched_hook_enabled";
+export type ExecuteVariant =
+  | "unmodified"
+  | "patched_hook_disabled"
+  | "patched_hook_enabled"
+  | "patched_hook_direct";
 
 export interface BrowserNetworkRecord {
   sessionId: string;
@@ -94,7 +98,13 @@ export interface EffectComparisonEntry {
   fromCondition: string;
   toCondition: string;
   cacheState: "cold" | "warm";
-  effectKind: "delivery" | "replacement" | "combined" | "patch_overhead_control";
+  effectKind:
+    | "delivery"
+    | "replacement"
+    | "combined"
+    | "patch_overhead_control"
+    | "fastpath_vs_old"
+    | "fastpath_vs_wine";
   serverFinishedByteDelta: number;
   fixedAssetByteDelta: number;
   variableControlByteDelta: number;
@@ -195,6 +205,34 @@ export interface ArtifactIdentifiers {
   processWasmSha256: string | null;
 }
 
+export interface DiagnosticSweepPoint {
+  condition: string;
+  executeVariant: ExecuteVariant;
+  iterations: number;
+  expectedMulDivCalls: number;
+  trials: number;
+  passCount: number;
+  medianDeliveryPrepMs: number | null;
+  medianFirstResponseMs: number | null;
+  medianGuestDurationMs: number | null;
+  medianTotalWallClockMs: number;
+  guestLoopOverZeroMs: number | null;
+  nsPerCall: number | null;
+}
+
+export interface BrowserEvalDiagnostics {
+  note: string;
+  iterationSweep: DiagnosticSweepPoint[];
+  stageBreakdownSummary: Array<{
+    condition: string;
+    cacheState: "cold" | "warm";
+    medianDeliveryPrepMs: number | null;
+    medianStartupToFirstResponseMs: number | null;
+    medianGuestDurationMs: number | null;
+    medianTotalWallClockMs: number;
+  }>;
+}
+
 export interface BrowserEvalReport {
   schemaVersion: 3;
   kind: "chromium_execute_smoke_ab" | "chromium_execute_integrated_abcd";
@@ -213,6 +251,7 @@ export interface BrowserEvalReport {
   trials: ChromiumTrialResult[];
   summary: Record<string, ConditionSummaryStats>;
   effectDecomposition: EffectComparisonEntry[];
+  diagnostics?: BrowserEvalDiagnostics;
   negativeTests: NegativeTestJudgment[];
   scheduleReasons: string[];
   allPassed: boolean;
@@ -1011,6 +1050,7 @@ const REQUIRED_WIN32_NEGATIVE_TESTS = [
   "win32_disconnected_hook_fails_despite_matching_checksum",
   "win32_fault_delta_wasm_changes_guest_checksum",
   "win32_single_call_perturb_exact_checksum",
+  "win32_direct_single_call_perturb_exact_checksum",
   "win32_wasm_sha256_mismatch_rejects_before_launch",
   "win32_build_record_disk_swap_rejects_before_launch",
   "win32_precommit_fault_zero_delegations",
@@ -1023,6 +1063,7 @@ interface ConditionSpec {
   executeVariant: ExecuteVariant;
   executeOutDir: string;
   enableWin32MbtMulDiv: boolean;
+  enableWin32MbtMulDivDirect?: boolean;
   expectedMuldivWasmCalls: number;
   expectHookBound: boolean;
 }
@@ -1047,6 +1088,7 @@ export async function runBrowserEvalSuite(options: {
   chromeBin?: string;
   wineBin?: string;
   skipNegativeTests?: boolean;
+  runDiagnostics?: boolean;
 }): Promise<BrowserEvalReport> {
   const { bin: chromeBin, version: chromeVersion } = findChromeBinary(options.chromeBin);
   const seed = options.seed ?? 42;
@@ -1127,6 +1169,7 @@ export async function runBrowserEvalSuite(options: {
         executeVariant: "patched_hook_enabled",
         executeOutDir: options.executeOutDir,
         enableWin32MbtMulDiv: true,
+        enableWin32MbtMulDivDirect: false,
         expectedMuldivWasmCalls: expectedTotalMulDivCalls,
         expectHookBound: true,
       },
@@ -1136,6 +1179,27 @@ export async function runBrowserEvalSuite(options: {
         executeVariant: "patched_hook_enabled",
         executeOutDir: options.executeOutDir,
         enableWin32MbtMulDiv: true,
+        enableWin32MbtMulDivDirect: false,
+        expectedMuldivWasmCalls: expectedTotalMulDivCalls,
+        expectHookBound: true,
+      },
+      {
+        name: "E_upstream_execute_plus_win32_mbt_direct",
+        mode: "full",
+        executeVariant: "patched_hook_direct",
+        executeOutDir: options.executeOutDir,
+        enableWin32MbtMulDiv: true,
+        enableWin32MbtMulDivDirect: true,
+        expectedMuldivWasmCalls: expectedTotalMulDivCalls,
+        expectHookBound: true,
+      },
+      {
+        name: "F_winecute_delivery_plus_win32_mbt_direct",
+        mode: "specialized",
+        executeVariant: "patched_hook_direct",
+        executeOutDir: options.executeOutDir,
+        enableWin32MbtMulDiv: true,
+        enableWin32MbtMulDivDirect: true,
         expectedMuldivWasmCalls: expectedTotalMulDivCalls,
         expectHookBound: true,
       },
@@ -1241,6 +1305,7 @@ export async function runBrowserEvalSuite(options: {
           expectedWin32WasmSha256: cond.enableWin32MbtMulDiv ? expectedWin32WasmSha256 : undefined,
           win32CapabilitiesPath: cond.enableWin32MbtMulDiv ? options.win32CapabilitiesPath : undefined,
           enableWin32MbtMulDiv: cond.enableWin32MbtMulDiv,
+          enableWin32MbtMulDivDirect: Boolean(cond.enableWin32MbtMulDivDirect),
           cacheControl: "no-store",
         });
         coldServers.set(cond.name, srv);
@@ -1309,6 +1374,7 @@ export async function runBrowserEvalSuite(options: {
           expectedWin32WasmSha256: cond.enableWin32MbtMulDiv ? expectedWin32WasmSha256 : undefined,
           win32CapabilitiesPath: cond.enableWin32MbtMulDiv ? options.win32CapabilitiesPath : undefined,
           enableWin32MbtMulDiv: cond.enableWin32MbtMulDiv,
+          enableWin32MbtMulDivDirect: Boolean(cond.enableWin32MbtMulDivDirect),
           cacheControl: "public, max-age=3600",
         });
         const prof = mkdtempSync(path.join(os.tmpdir(), `winecute-warm-${cond.name}-`));
@@ -1791,6 +1857,39 @@ export async function runBrowserEvalSuite(options: {
         },
       );
 
+      // 11b / 14. Single-call +1 perturb on Wasm-to-Wasm direct fast-path -> proves direct path genuinely calls real Wasm export
+      await runNegativeCase(
+        {
+          name: "win32_direct_single_call_perturb_exact_checksum",
+          expectSuccess: false,
+          expectedExactFixtureMulDivCalls: expectedTotalMulDivCalls,
+          expectedExactCommitted: expectedTotalMulDivCalls,
+          expectedExactDelegated: 0,
+          expectedExactChecksum: singlePerturbExpected.checksum,
+          requireHookBound: true,
+          requireNormalTrialReasonPrefix: "CHECKSUM_MISMATCH",
+        },
+        {
+          mode: "specialized",
+          executeOutDir: options.executeOutDir,
+          probeExePath: options.probeExePath,
+          probeHelperDllPath: options.probeHelperDllPath,
+          probeBranchBDllPath: options.probeBranchBDllPath,
+          specializedDistDir: options.specializedDistDir,
+          win32WasmBytesOverride: singlePerturbWasm,
+          testOnlyExpectedWin32WasmSha256: sha256Bytes(singlePerturbWasm),
+          win32CapabilitiesPath: options.win32CapabilitiesPath,
+          enableWin32MbtMulDiv: true,
+          enableWin32MbtMulDivDirect: true,
+        },
+        "a",
+        {
+          oracleForTrial: oracleA,
+          expectedMuldivWasmCalls: expectedTotalMulDivCalls,
+          expectHookBound: true,
+        },
+      );
+
       // 9. Corrupted win32_mbt.wasm SHA-256 mismatch (in-transit) -> rejected before launch (0 calls)
       await runNegativeCase(
         {
@@ -2102,6 +2201,196 @@ export async function runBrowserEvalSuite(options: {
       "combined",
       "Combined delivery + replacement effect (NOT delivery-only)",
     );
+    addEffect(
+      "C_upstream_execute_plus_win32_mbt",
+      "E_upstream_execute_plus_win32_mbt_direct",
+      cs,
+      "fastpath_vs_old",
+      "Direct Wasm-to-Wasm fastpath vs JS trampoline (standard delivery)",
+    );
+    addEffect(
+      "D_winecute_delivery_plus_win32_mbt",
+      "F_winecute_delivery_plus_win32_mbt_direct",
+      cs,
+      "fastpath_vs_old",
+      "Direct Wasm-to-Wasm fastpath vs JS trampoline (specialized delivery)",
+    );
+    addEffect(
+      "A_upstream_execute_standard",
+      "E_upstream_execute_plus_win32_mbt_direct",
+      cs,
+      "fastpath_vs_wine",
+      "Direct Wasm-to-Wasm fastpath vs original Wine MulDiv (standard delivery)",
+    );
+    addEffect(
+      "B_winecute_delivery",
+      "F_winecute_delivery_plus_win32_mbt_direct",
+      cs,
+      "fastpath_vs_wine",
+      "Direct Wasm-to-Wasm fastpath vs original Wine MulDiv (specialized delivery)",
+    );
+    addEffect(
+      "E_upstream_execute_plus_win32_mbt_direct",
+      "F_winecute_delivery_plus_win32_mbt_direct",
+      cs,
+      "delivery",
+      "Delivery specialization effect (direct fastpath ON)",
+    );
+    addEffect(
+      "A_upstream_execute_standard",
+      "F_winecute_delivery_plus_win32_mbt_direct",
+      cs,
+      "combined",
+      "Combined delivery + direct fastpath effect vs A",
+    );
+  }
+
+  // 5c. Optional diagnostic-only stage breakdown & N-scaling sweep (never mixed into main benchmark trials)
+  let diagnostics: BrowserEvalDiagnostics | undefined;
+  if (options.runDiagnostics && isIntegratedAbcd) {
+    const sweepIterations = [0, 1000, 10000, 100000, 500000];
+    const sweepConditions = conditions.filter(
+      (c) =>
+        c.name === "A_upstream_execute_standard" ||
+        c.name === "C_upstream_execute_plus_win32_mbt" ||
+        c.name === "E_upstream_execute_plus_win32_mbt_direct",
+    );
+    const sweepOracles = new Map<number, ReferenceOracle>();
+    for (const n of sweepIterations) {
+      sweepOracles.set(
+        n,
+        runHostWineOracle({
+          pePath: options.probeExePath,
+          seed,
+          iterations: n,
+          branch: "a",
+          wineBin: options.wineBin,
+        }),
+      );
+    }
+
+    const iterationSweep: DiagnosticSweepPoint[] = [];
+    for (const cond of sweepConditions) {
+      const srv = await startDeliveryServer({
+        mode: cond.mode,
+        executeOutDir: cond.executeOutDir,
+        probeExePath: options.probeExePath,
+        probeHelperDllPath: options.probeHelperDllPath,
+        probeBranchBDllPath: options.probeBranchBDllPath,
+        specializedDistDir: cond.mode === "specialized" ? options.specializedDistDir : undefined,
+        win32WasmPath: cond.enableWin32MbtMulDiv ? options.win32WasmPath : undefined,
+        expectedWin32WasmSha256: cond.enableWin32MbtMulDiv ? expectedWin32WasmSha256 : undefined,
+        win32CapabilitiesPath: cond.enableWin32MbtMulDiv ? options.win32CapabilitiesPath : undefined,
+        enableWin32MbtMulDiv: cond.enableWin32MbtMulDiv,
+        enableWin32MbtMulDivDirect: Boolean(cond.enableWin32MbtMulDivDirect),
+        cacheControl: "public, max-age=3600",
+      });
+      const prof = mkdtempSync(path.join(os.tmpdir(), `winecute-diag-sweep-${cond.name}-`));
+      try {
+        // Warmup once
+        srv.setTrialInput({ trialId: `diag_warmup_${cond.name}`, seed, iterations: 1000, branch: "a" });
+        await runSingleChromiumTrial({
+          trialId: `diag_warmup_${cond.name}`,
+          chromeBin,
+          baseUrl: srv.baseUrl,
+          condition: `DIAG_WARMUP_${cond.name}`,
+          executeVariant: cond.executeVariant,
+          deliveryMode: cond.mode,
+          cacheState: "warm",
+          branch: "a",
+          trialIndex: 0,
+          profileDir: prof,
+          oracle: sweepOracles.get(1000),
+          warmupOk: true,
+          expectedMuldivWasmCalls: cond.enableWin32MbtMulDiv ? 1000 + PROBE_ABI_MULDIV_CALLS : 0,
+          expectHookBound: cond.expectHookBound,
+          summarizeServer: srv.summarizeTransfer,
+          resetServerLog: srv.resetTransferLog,
+        });
+
+        let baselineZeroGuestMs: number | null = null;
+        for (const n of sweepIterations) {
+          const expectedCalls = cond.enableWin32MbtMulDiv ? n + PROBE_ABI_MULDIV_CALLS : 0;
+          const subTrials: ChromiumTrialResult[] = [];
+          for (let k = 1; k <= 2; k++) {
+            const tid = `diag_${cond.name}_N${n}_${k}`;
+            srv.setTrialInput({ trialId: tid, seed, iterations: n, branch: "a" });
+            const { trial } = await runSingleChromiumTrial({
+              trialId: tid,
+              chromeBin,
+              baseUrl: srv.baseUrl,
+              condition: `DIAG_${cond.name}`,
+              executeVariant: cond.executeVariant,
+              deliveryMode: cond.mode,
+              cacheState: "warm",
+              branch: "a",
+              trialIndex: k,
+              profileDir: prof,
+              oracle: sweepOracles.get(n),
+              warmupOk: true,
+              expectedMuldivWasmCalls: expectedCalls,
+              expectHookBound: cond.expectHookBound,
+              summarizeServer: srv.summarizeTransfer,
+              resetServerLog: srv.resetTransferLog,
+            });
+            subTrials.push(trial);
+          }
+          const passed = subTrials.filter((t) => t.ok);
+          const preps = passed.map((t) => t.deliveryPrepMs).filter((v): v is number => typeof v === "number");
+          const firsts = passed.map((t) => t.firstResponseMs).filter((v): v is number => typeof v === "number");
+          const guests = passed.map((t) => t.guestDurationMs).filter((v): v is number => typeof v === "number");
+          const medGuest = guests.length > 0 ? median(guests) : null;
+          if (n === 0) {
+            baselineZeroGuestMs = medGuest;
+          }
+          const guestLoopOverZeroMs =
+            medGuest !== null && baselineZeroGuestMs !== null ? medGuest - baselineZeroGuestMs : null;
+          const nsPerCall =
+            n > 0 && guestLoopOverZeroMs !== null ? (guestLoopOverZeroMs * 1_000_000) / n : null;
+          iterationSweep.push({
+            condition: cond.name,
+            executeVariant: cond.executeVariant,
+            iterations: n,
+            expectedMulDivCalls: n + PROBE_ABI_MULDIV_CALLS,
+            trials: subTrials.length,
+            passCount: passed.length,
+            medianDeliveryPrepMs: preps.length > 0 ? median(preps) : null,
+            medianFirstResponseMs: firsts.length > 0 ? median(firsts) : null,
+            medianGuestDurationMs: medGuest,
+            medianTotalWallClockMs: median(subTrials.map((t) => t.totalWallClockMs)),
+            guestLoopOverZeroMs,
+            nsPerCall,
+          });
+        }
+      } finally {
+        await srv.close();
+        safeRemoveDir(prof);
+      }
+    }
+
+    const stageBreakdownSummary = Object.entries(summary).map(([key, st]) => {
+      const idx = key.lastIndexOf(":");
+      const condition = key.slice(0, idx);
+      const cacheState = key.slice(idx + 1) as "cold" | "warm";
+      const startupToFirst =
+        st.medianDeliveryPrepMs !== null && st.medianFirstResponseMs !== null
+          ? st.medianFirstResponseMs - st.medianDeliveryPrepMs
+          : null;
+      return {
+        condition,
+        cacheState,
+        medianDeliveryPrepMs: st.medianDeliveryPrepMs,
+        medianStartupToFirstResponseMs: startupToFirst,
+        medianGuestDurationMs: st.medianGuestDurationMs,
+        medianTotalWallClockMs: st.medianTotalWallClockMs,
+      };
+    });
+
+    diagnostics = {
+      note: "Diagnostic-only N-scaling sweep (warm, 2 trials/point, zero per-call timers) and benchmark stage breakdown",
+      iterationSweep,
+      stageBreakdownSummary,
+    };
   }
 
   const sched = judgePlannedSchedule({
@@ -2136,6 +2425,7 @@ export async function runBrowserEvalSuite(options: {
     trials,
     summary,
     effectDecomposition,
+    ...(diagnostics ? { diagnostics } : {}),
     negativeTests,
     scheduleReasons: sched.reasons,
     allPassed: sched.allPassed,
