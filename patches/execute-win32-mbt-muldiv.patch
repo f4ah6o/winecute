@@ -336,7 +336,7 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
        // Only Wine's exact AMD64 stub ABI carries its private HWND selectors.
        // In particular, a native Windows win32u.dll is not a Wine service source.
        const win32u = dll && path.split(/[\\/]/).at(-1).toLowerCase()==='win32u.dll';
-@@ -5217,7 +5268,24 @@
+@@ -5217,7 +5268,25 @@
                if (label==='RtlInitNlsTables') nativeNlsInit=va+BigInt(target);
                if (label==='RtlResetRtlTranslations') nativeNlsReset=va+BigInt(target);
              }
@@ -362,7 +362,7 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
          }
        }
        // Native ntdll can call its own NT entry directly, without a PE import.
-@@ -5956,6 +6024,25 @@
+@@ -5956,6 +6025,25 @@
      options.execution?.releaseCpuLease?.();
      options.jit?.pulmu?.report(core,true);
      pulmuProcessor?.report?.(true);
