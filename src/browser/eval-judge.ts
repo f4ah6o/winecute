@@ -80,6 +80,7 @@ export interface TrialJudgmentInput {
   targetInt3Observed?: number | null;
   unrelatedInt3Observed?: number | null;
   kwemuEntryFallbacks?: number | null;
+  prologueMismatches?: number | null;
   int3Traps?: number | null;
   nonTrapCalls?: number | null;
   entryByteBefore?: number | null;
@@ -90,6 +91,8 @@ export interface TrialJudgmentInput {
   entryPrologueAfterRunHex?: string | null;
   staleBindingDetected?: boolean | null;
   schemaVersion?: number;
+  startMarkerPrefix?: string;
+  doneMarker?: string;
 }
 
 export interface TrialJudgment {
@@ -122,6 +125,7 @@ export interface NegativeTestExpectation {
   expectedExactInt3Traps?: number;
   expectedExactTargetInt3Observed?: number;
   expectedExactKwemuEntryFallbacks?: number;
+  expectedExactPrologueMismatches?: number;
   expectedExactNonTrapCalls?: number;
   requireObserverArmed?: boolean;
   forbidInt3EntryByte?: boolean;
@@ -155,6 +159,7 @@ export interface NegativeTestObservation {
   targetInt3Observed?: number | null;
   unrelatedInt3Observed?: number | null;
   kwemuEntryFallbacks?: number | null;
+  prologueMismatches?: number | null;
   int3Traps?: number | null;
   nonTrapCalls?: number | null;
   entryByteBefore?: number | null;
@@ -184,6 +189,7 @@ export interface NegativeTestJudgment {
   targetInt3Observed?: number | null;
   unrelatedInt3Observed?: number | null;
   kwemuEntryFallbacks?: number | null;
+  prologueMismatches?: number | null;
   int3Traps?: number | null;
   nonTrapCalls?: number | null;
   entryByteBefore?: number | null;
@@ -459,13 +465,22 @@ export interface ScheduleCheckResult {
 }
 
 const CHECKSUM_RE = /^0x[0-9a-fA-F]{8}$/;
-const START_LINE_RE =
-  /^WINECUTE_PROBE_START TRIAL_ID=([^\s]+) SEED=(-?\d+) ITERATIONS=(\d+) BRANCH=([a-zA-Z0-9_-]+)$/;
+
+function buildStartLineRegex(prefix: string): RegExp {
+  const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(
+    `^${escaped} TRIAL_ID=([^\\s]+) SEED=(-?\\d+) ITERATIONS=(\\d+) BRANCH=([a-zA-Z0-9_-]+)$`,
+  );
+}
 
 export function parseAndValidateProbeOutput(
   stdout: string,
   expectedTrialId?: string,
+  options?: { startMarkerPrefix?: string; doneMarker?: string },
 ): ParsedProbeOutput {
+  const startPrefix = options?.startMarkerPrefix ?? "WINECUTE_PROBE_START";
+  const doneMarker = options?.doneMarker ?? "WINECUTE_PROBE_DONE";
+  const startLineRe = buildStartLineRegex(startPrefix);
   const reasons: string[] = [];
   const lines = stdout
     .replace(/\r\n/g, "\n")
@@ -485,9 +500,9 @@ export function parseAndValidateProbeOutput(
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    if (line.startsWith("WINECUTE_PROBE_START")) {
+    if (line.startsWith(startPrefix)) {
       startMarkerCount++;
-      const m = line.match(START_LINE_RE);
+      const m = line.match(startLineRe);
       if (!m) {
         reasons.push(`MALFORMED_START_MARKER:${line}`);
       } else {
@@ -510,7 +525,7 @@ export function parseAndValidateProbeOutput(
       } else {
         muldivCallsList.push(Number(raw));
       }
-    } else if (line === "WINECUTE_PROBE_DONE") {
+    } else if (line === doneMarker) {
       doneMarkerCount++;
       if (doneLineIndex === -1) doneLineIndex = i;
     }
@@ -567,7 +582,10 @@ export function judgeNormalTrial(
   trial: TrialJudgmentInput,
   oracle: ReferenceOracle | undefined,
 ): TrialJudgment {
-  const parsed = parseAndValidateProbeOutput(trial.stdout, trial.trialId);
+  const parsed = parseAndValidateProbeOutput(trial.stdout, trial.trialId, {
+    startMarkerPrefix: trial.startMarkerPrefix,
+    doneMarker: trial.doneMarker,
+  });
   const reasons: string[] = [...parsed.reasons];
 
   if (!oracle) {
@@ -676,6 +694,13 @@ export function judgeNormalTrial(
       reasons.push(`INVALID_KWEMU_ENTRY_FALLBACKS_COUNTER:${String(trial.kwemuEntryFallbacks)}`);
     } else if (trial.kwemuEntryFallbacks !== 0) {
       reasons.push(`UNEXPECTED_KWEMU_ENTRY_FALLBACKS:${trial.kwemuEntryFallbacks}`);
+    }
+    if (trial.prologueMismatches !== undefined && trial.prologueMismatches !== null) {
+      if (!isValidNonNegInt(trial.prologueMismatches)) {
+        reasons.push(`INVALID_PROLOGUE_MISMATCHES_COUNTER:${String(trial.prologueMismatches)}`);
+      } else if (trial.prologueMismatches !== 0) {
+        reasons.push(`UNEXPECTED_PROLOGUE_MISMATCH:${trial.prologueMismatches}`);
+      }
     }
     if (trial.entryByteBefore === undefined || trial.entryByteBefore === null) {
       reasons.push("MISSING_NONTRAP_ENTRY_BYTE_BEFORE");
@@ -922,6 +947,17 @@ export function judgeNegativeTest(
       );
     }
   }
+  if (spec.expectedExactPrologueMismatches !== undefined) {
+    if (obs.prologueMismatches === undefined || obs.prologueMismatches === null) {
+      reasons.push("MISSING_PROLOGUE_MISMATCHES_OBSERVATION");
+    } else if (!isValidNonNegInt(obs.prologueMismatches)) {
+      reasons.push(`INVALID_PROLOGUE_MISMATCHES_COUNTER:${String(obs.prologueMismatches)}`);
+    } else if (obs.prologueMismatches !== spec.expectedExactPrologueMismatches) {
+      reasons.push(
+        `PROLOGUE_MISMATCHES_MISMATCH:expected=${spec.expectedExactPrologueMismatches}:actual=${obs.prologueMismatches}`,
+      );
+    }
+  }
   if (spec.expectedExactInt3Traps !== undefined) {
     if (obs.int3Traps === undefined || obs.int3Traps === null) {
       reasons.push("MISSING_INT3_TRAPS_OBSERVATION");
@@ -1021,6 +1057,7 @@ export function judgeNegativeTest(
     targetInt3Observed: obs.targetInt3Observed,
     unrelatedInt3Observed: obs.unrelatedInt3Observed,
     kwemuEntryFallbacks: obs.kwemuEntryFallbacks,
+    prologueMismatches: obs.prologueMismatches,
     int3Traps: obs.int3Traps,
     nonTrapCalls: obs.nonTrapCalls,
     entryByteBefore: obs.entryByteBefore,

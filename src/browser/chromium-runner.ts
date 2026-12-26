@@ -162,6 +162,7 @@ export interface ChromiumTrialResult {
   targetInt3Observed: number | null;
   unrelatedInt3Observed: number | null;
   kwemuEntryFallbacks: number | null;
+  prologueMismatches: number | null;
   int3Traps: number | null;
   nonTrapCalls: number | null;
   entryByteBefore: number | null;
@@ -288,7 +289,7 @@ function safeRemoveDir(dir: string): void {
   }
 }
 
-function findChromeBinary(explicitBin?: string): { bin: string; version: string } {
+export function findChromeBinary(explicitBin?: string): { bin: string; version: string } {
   const candidates = [
     explicitBin,
     process.env.WINECUTE_CHROME_BIN,
@@ -307,7 +308,7 @@ function findChromeBinary(explicitBin?: string): { bin: string; version: string 
   throw new Error(`No Chromium/Chrome binary found (tried: ${candidates.join(", ")})`);
 }
 
-function findWineBinary(explicitBin?: string): string {
+export function findWineBinary(explicitBin?: string): string {
   const candidates = [
     explicitBin,
     process.env.WINECUTE_WINE_BIN,
@@ -503,6 +504,8 @@ export async function runSingleChromiumTrial(params: {
   expectNonTrap?: boolean;
   expectInt3PositiveControl?: boolean;
   enableStartupOpt?: boolean;
+  startMarkerPrefix?: string;
+  doneMarker?: string;
   timeoutMs?: number;
   summarizeServer: (trialId?: string) => ServerTransferSummary;
   resetServerLog: () => void;
@@ -750,6 +753,7 @@ export async function runSingleChromiumTrial(params: {
         targetInt3Observed?: number | null;
         unrelatedInt3Observed?: number | null;
         kwemuEntryFallbacks?: number | null;
+        prologueMismatches?: number | null;
         fixtureMulDivCalls?: number | null;
         internalMulDivCalls?: number | null;
         attempted?: number | null;
@@ -849,6 +853,7 @@ export async function runSingleChromiumTrial(params: {
     const targetInt3Observed = numOrNull(statsObj?.targetInt3Observed);
     const unrelatedInt3Observed = numOrNull(statsObj?.unrelatedInt3Observed);
     const kwemuEntryFallbacks = numOrNull(statsObj?.kwemuEntryFallbacks);
+    const prologueMismatches = numOrNull(statsObj?.prologueMismatches);
     const int3Traps = numOrNull(statsObj?.int3Traps);
     const nonTrapCalls = numOrNull(statsObj?.nonTrapCalls);
     const entryByteBefore = numOrNull(statsObj?.entryByteBefore);
@@ -970,6 +975,7 @@ export async function runSingleChromiumTrial(params: {
         targetInt3Observed,
         unrelatedInt3Observed,
         kwemuEntryFallbacks,
+        prologueMismatches,
         int3Traps,
         nonTrapCalls,
         entryByteBefore,
@@ -980,6 +986,8 @@ export async function runSingleChromiumTrial(params: {
         entryPrologueAfterRunHex,
         staleBindingDetected,
         schemaVersion: 6,
+        startMarkerPrefix: params.startMarkerPrefix,
+        doneMarker: params.doneMarker,
       },
       params.oracle,
     );
@@ -1051,6 +1059,7 @@ export async function runSingleChromiumTrial(params: {
       targetInt3Observed,
       unrelatedInt3Observed,
       kwemuEntryFallbacks,
+      prologueMismatches,
       int3Traps,
       nonTrapCalls,
       entryByteBefore,
@@ -1140,6 +1149,7 @@ export async function runSingleChromiumTrial(params: {
       targetInt3Observed: null,
       unrelatedInt3Observed: null,
       kwemuEntryFallbacks: null,
+      prologueMismatches: null,
       int3Traps: null,
       nonTrapCalls: null,
       entryByteBefore: null,

@@ -107,8 +107,13 @@ export interface DeliveryServerOptions {
   mode: DeliveryMode;
   executeOutDir: string;
   probeExePath: string;
-  probeHelperDllPath: string;
+  probeHelperDllPath?: string;
   probeBranchBDllPath?: string;
+  /**
+   * Optional guest start marker prefix for chunk-safe firstResponseMs detection.
+   * Defaults to "WINECUTE_PROBE_START".
+   */
+  startMarkerPrefix?: string;
   specializedDistDir?: string;
   cacheControl?: string;
   /**
@@ -325,7 +330,11 @@ function buildBrowserHtml(): string {
       const enableStartupOpt = Boolean(cfg.enableStartupOpt);
       const omitFs = new Set((cfg.omitFromGuestFs || []).map((s) => s.toLowerCase()));
       const trialId = cfg.trialInput?.trialId || "default";
-      const startMarkerRegex = new RegExp("WINECUTE_PROBE_START TRIAL_ID=" + trialId.replace(/[.*+?^$()|[\\]\\\\]/g, "\\\\$&") + "\\\\b");
+      const startPrefix = (typeof cfg.startMarkerPrefix === "string" && cfg.startMarkerPrefix.length > 0)
+        ? cfg.startMarkerPrefix
+        : "WINECUTE_PROBE_START";
+      const escapedPrefix = startPrefix.replace(/[.*+?^$()|[\\]\\\\]/g, "\\\\$&");
+      const startMarkerRegex = new RegExp(escapedPrefix + " TRIAL_ID=" + trialId.replace(/[.*+?^$()|[\\]\\\\]/g, "\\\\$&") + "\\\\b");
 
       const expectedHashes = new Map();
       let eagerDlls = [];
@@ -426,7 +435,7 @@ function buildBrowserHtml(): string {
       const fetchPromises = [
         processWasmTask,
         fetchStrict("/probe.exe", "asset_fetch", cfg.probeExeSha256),
-        omitFs.has("probe_helper.dll")
+        !cfg.hasHelperDll || omitFs.has("probe_helper.dll")
           ? Promise.resolve(null)
           : fetchStrict("/probe_helper.dll", "asset_fetch", cfg.probeHelperSha256),
         cfg.hasBranchBDll && !omitFs.has("probe_branch_b.dll")
@@ -557,6 +566,7 @@ function buildBrowserHtml(): string {
             targetInt3Observed: finiteOrNull(stats.targetInt3Observed),
             unrelatedInt3Observed: finiteOrNull(stats.unrelatedInt3Observed),
             kwemuEntryFallbacks: finiteOrNull(stats.kwemuEntryFallbacks),
+            prologueMismatches: finiteOrNull(stats.prologueMismatches),
             fixtureMulDivCalls: finiteOrNull(stats.fixtureMulDivCalls),
             internalMulDivCalls: finiteOrNull(stats.internalMulDivCalls),
             attempted: finiteOrNull(stats.attempted),
@@ -732,7 +742,9 @@ export async function startDeliveryServer(
   const executeOutAbs = path.resolve(options.executeOutDir);
   const assetsRootAbs = path.join(executeOutAbs, "assets");
   const probeExeBytes = readFileSync(path.resolve(options.probeExePath));
-  const probeHelperBytes = readFileSync(path.resolve(options.probeHelperDllPath));
+  const probeHelperBytes = options.probeHelperDllPath
+    ? readFileSync(path.resolve(options.probeHelperDllPath))
+    : null;
   const probeBranchBBytes = options.probeBranchBDllPath
     ? readFileSync(path.resolve(options.probeBranchBDllPath))
     : null;
@@ -746,7 +758,7 @@ export async function startDeliveryServer(
     : null;
 
   const probeExeSha256 = sha256Bytes(probeExeBytes);
-  const probeHelperSha256 = sha256Bytes(probeHelperBytes);
+  const probeHelperSha256 = probeHelperBytes ? sha256Bytes(probeHelperBytes) : undefined;
   const probeBranchBSha256 = probeBranchBBytes ? sha256Bytes(probeBranchBBytes) : undefined;
   const actualWin32WasmSha256 = win32WasmBytes ? sha256Bytes(win32WasmBytes) : undefined;
 
@@ -796,13 +808,15 @@ export async function startDeliveryServer(
   let allowedSpecializedAssets: Map<string, string> | null = null;
   const provenance: AssetProvenanceRecord[] = [
     { url: "/probe.exe", sourceKind: "guest_pe", sha256: probeExeSha256, bytes: probeExeBytes.byteLength },
-    {
+  ];
+  if (probeHelperBytes && probeHelperSha256) {
+    provenance.push({
       url: "/probe_helper.dll",
       sourceKind: "guest_app_dll",
       sha256: probeHelperSha256,
       bytes: probeHelperBytes.byteLength,
-    },
-  ];
+    });
+  }
   if (probeBranchBBytes && probeBranchBSha256) {
     provenance.push({
       url: "/probe_branch_b.dll",
@@ -1003,8 +1017,10 @@ export async function startDeliveryServer(
           mode: options.mode,
           verifyHashes: options.mode === "specialized",
           trialInput: currentTrialInput,
+          startMarkerPrefix: options.startMarkerPrefix ?? "WINECUTE_PROBE_START",
           omitFromGuestFs: options.omitFromGuestFs ?? [],
           probeExeSha256,
+          hasHelperDll: Boolean(probeHelperBytes),
           probeHelperSha256,
           hasBranchBDll: Boolean(probeBranchBBytes),
           probeBranchBSha256,
@@ -1070,7 +1086,7 @@ export async function startDeliveryServer(
     }
 
     if (pathname === "/probe_helper.dll") {
-      if (omitSet.has("probe_helper.dll")) {
+      if (!probeHelperBytes || omitSet.has("probe_helper.dll")) {
         respond(
           404,
           "text/plain; charset=utf-8",
