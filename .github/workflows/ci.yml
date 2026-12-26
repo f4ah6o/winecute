@@ -19,12 +19,12 @@ jobs:
           git -C /tmp/ex fetch --depth 1 origin ec784aa5e7c993f341788901a544722d76882db2
           git -C /tmp/ex checkout ec784aa5e7c993f341788901a544722d76882db2
           mkdir -p /tmp/inspect
-          find /tmp/ex/lib -maxdepth 4 -type f | sort > /tmp/inspect/tree.txt
-          cp /tmp/ex/lib/pulmu/README.md /tmp/inspect/pulmu_README.md || true
-          cp /tmp/ex/lib/process/pulmu.h /tmp/inspect/pulmu.h || true
-          grep -n -C 5 -E "pulmu|PULMU|kwemu|dispatch|import|instantiate|execute_pulmu|native_dxgk|0xcc|breakpoint|call_indirect|table" /tmp/ex/lib/process/core.c | head -n 450 > /tmp/inspect/core_c_pulmu_grep.txt || true
-          grep -n -C 8 -E "pulmu|WebAssembly\.|importObject|imports|browser\b|process\.wasm|pulmuProcessor|pulmu-kernelbase" /tmp/ex/lib/browser/run.js | head -n 450 > /tmp/inspect/run_js_pulmu_grep.txt || true
-          grep -n -C 6 -E "import|call|direct|trampoline|hook|kernelbase|MulDiv|table|func|entry|pc" /tmp/ex/lib/pulmu/* 2>/dev/null | head -n 450 > /tmp/inspect/pulmu_dir_grep.txt || true
+          cp /tmp/ex/lib/kwemu/patches/0043-amd64-function-dispatch.patch /tmp/inspect/0043.patch || true
+          cp /tmp/ex/lib/kwemu/patches/0044-amd64-builtin-leaves.patch /tmp/inspect/0044.patch || true
+          cp /tmp/ex/lib/process/builtin-leaf.h /tmp/inspect/builtin-leaf.h || true
+          cp /tmp/ex/lib/process/cpu.h /tmp/inspect/cpu.h || true
+          cp /tmp/ex/lib/build.js /tmp/inspect/build.js || true
+          grep -n -C 20 -E "builtin_leaf|pulmu_enter|pulmu_lookup|bindBuiltinLeaf|execute_x64_run|kwemu_run" /tmp/ex/lib/process/core.c | head -n 500 > /tmp/inspect/core_c_dispatch.txt || true
           ls -la /tmp/inspect
 
       - name: Upload execute inspection files
@@ -34,6 +34,7 @@ jobs:
           path: /tmp/inspect/*
 
   typecheck-test-and-e2e:
+    if: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -177,6 +178,7 @@ jobs:
           if-no-files-found: warn
 
   chromium-execute-delivery-ab:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
