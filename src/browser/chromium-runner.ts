@@ -2624,7 +2624,7 @@ export async function runBrowserEvalSuite(options: {
     (!diagRequested || diagCheck.status === "PASS");
 
   return {
-    schemaVersion: 4,
+    schemaVersion: 5,
     kind: reportKind,
     integratedPassEligible: sched.integratedPassEligible,
     functionalPassed,

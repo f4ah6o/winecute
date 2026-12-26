@@ -73,7 +73,7 @@ diff --git a/lib/kwemu/patches/0044-amd64-builtin-leaves.patch b/lib/kwemu/patch
 diff --git a/lib/process/core.c b/lib/process/core.c
 --- a/lib/process/core.c
 +++ b/lib/process/core.c
-@@ -169,6 +169,28 @@ EXPORT("bindNativeDxgkFeaturePC") void bind_native_dxgk_feature_pc(uint64_t pc)
+@@ -169,6 +169,27 @@ EXPORT("bindNativeDxgkFeaturePC") void bind_native_dxgk_feature_pc(uint64_t pc)
      if (!native_dxgk_feature_pc) native_dxgk_feature_pc=pc;
  }
  
@@ -101,7 +101,7 @@ diff --git a/lib/process/core.c b/lib/process/core.c
  __attribute__((import_module("browser"),import_name("wow64Module")))
  extern unsigned wow64_module(unsigned op,unsigned handle,unsigned value,unsigned size);
  __attribute__((import_module("browser"),import_name("processRequest")))
-@@ -488,6 +510,130 @@ static uint64_t stack_argument(unsigned offset) {
+@@ -488,6 +509,130 @@ static uint64_t stack_argument(unsigned offset) {
          value |= (uint64_t)*translate(regs.gpr[4]+offset+i,READ) << (8*i);
      return value;
  }
@@ -232,7 +232,7 @@ diff --git a/lib/process/core.c b/lib/process/core.c
  WINE_IMPORT("_cputs") int wine_cputs(const char *);
  WINE_IMPORT("strchr") char *wine_strchr(const char *, int);
  WINE_IMPORT("RtlNtStatusToDosErrorNoTeb") uint32_t wine_error(uint32_t);
-@@ -4010,7 +4156,63 @@
+@@ -4010,7 +4155,63 @@
      if (regs.is_compat && breakpoint_opcode==0xcc && active->wow_leaf_gate) {
          const uint64_t cleanup=regs.rip-1-active->wow_leaf_gate;
          if (cleanup<=20 && !(cleanup&3)) return wow64_leaf_call((unsigned)cleanup);
