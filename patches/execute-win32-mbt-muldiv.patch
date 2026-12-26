@@ -382,11 +382,11 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
      const u32 = r => Number(read(r,4)), u16 = r => Number(read(r,2));
 @@ -5088,5 +5148,6 @@
        const ft=funcs ? span(u32(exp+28),funcs*4) : 0;
-       const nativeNtdll = dll && path.split(/[\\\/]/).at(-1).toLowerCase()==='ntdll.dll';
-+      const win32MbtKernelbase = dll && path.split(/[\\\/]/).at(-1).toLowerCase()==='kernelbase.dll';
+       const nativeNtdll = dll && path.split(/[\\/]/).at(-1).toLowerCase()==='ntdll.dll';
++      const win32MbtKernelbase = dll && path.split(/[\\/]/).at(-1).toLowerCase()==='kernelbase.dll';
        // Only Wine's exact AMD64 stub ABI carries its private HWND selectors.
        // In particular, a native Windows win32u.dll is not a Wine service source.
-       const win32u = dll && path.split(/[\\\/]/).at(-1).toLowerCase()==='win32u.dll';
+       const win32u = dll && path.split(/[\\/]/).at(-1).toLowerCase()==='win32u.dll';
 @@ -5217,7 +5278,48 @@
                if (label==='RtlInitNlsTables') nativeNlsInit=va+BigInt(target);
                if (label==='RtlResetRtlTranslations') nativeNlsReset=va+BigInt(target);
