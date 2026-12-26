@@ -177,6 +177,7 @@ export interface TrialStatsInput {
   guestDurationMs: number | null;
   totalWallClockMs: number;
   networkSettledMs: number;
+  coldStartupBreakdown?: ColdStartupBreakdown | null;
   serverTransfer: {
     requests?: number;
     finishedBodyBytes: number;
@@ -1146,6 +1147,7 @@ export interface ReaggregatedEvalReport {
   allTransferInvariantsOk: boolean;
   transferInvariantFailures: Array<{ trialId: string; breakdown: ExclusiveTransferBreakdown }>;
   summary: Record<string, ConditionSummaryStatsV4>;
+  coldStartupBreakdownSummary: ColdStartupBreakdownSummaryEntry[];
   excludedTrials: ExcludedTrialRecord[];
   pairedEffectDecomposition: PairedEffectComparisonEntry[];
   diagnosticsSweepReaggregation: ReaggregatedSweepDiagnostics | null;
@@ -1671,6 +1673,7 @@ export function reaggregateEvalReport(
   }
 
   const { summary, excludedTrials } = summarizeConditionGroups(obj.trials);
+  const coldStartupBreakdownSummary = summarizeColdStartupBreakdowns(obj.trials);
   const minPairs = options?.minRequiredPairs ?? 5;
   const pairedEffectDecomposition = computePairedEffectDecomposition(
     obj.trials,
@@ -1757,6 +1760,7 @@ export function reaggregateEvalReport(
     allTransferInvariantsOk: transferInvariantFailures.length === 0,
     transferInvariantFailures,
     summary,
+    coldStartupBreakdownSummary,
     excludedTrials,
     pairedEffectDecomposition,
     diagnosticsSweepReaggregation,

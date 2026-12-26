@@ -353,7 +353,9 @@ export function judgeDiagnostics(input: DiagnosticsCheckInput): DiagnosticsCheck
       pt.condition === "E_upstream_execute_plus_win32_mbt_direct" ||
       pt.condition === "F_winecute_delivery_plus_win32_mbt_direct" ||
       pt.condition === "G_upstream_execute_plus_win32_mbt_nontrap" ||
-      pt.condition === "H_winecute_delivery_plus_win32_mbt_nontrap";
+      pt.condition === "H_winecute_delivery_plus_win32_mbt_nontrap" ||
+      pt.condition === "I_upstream_execute_plus_win32_mbt_nontrap_opt" ||
+      pt.condition === "J_winecute_delivery_plus_win32_mbt_nontrap_opt";
     if (isBaselineNoWasm && pt.expectedMulDivCalls !== 0) {
       reasons.push(
         `DIAG_EXPECTED_MULDIV_CALLS_MISMATCH:${pKey}:expected=0:actual=${pt.expectedMulDivCalls}`,

@@ -2173,6 +2173,26 @@ test("Round 7 PR B: startupOpt is strictly opt-in and coldStartupBreakdown keeps
     assert.equal(ai.comparisonVerdict, "VALID");
     assert.equal(ai.effectKind, "nontrap_opt_vs_wine");
     assert.equal(ai.pairedWallClockMs.medianDelta, 40);
+
+    // 5. reaggregateEvalReport preserves coldStartupBreakdownSummary
+    const reaggBd = reaggregateEvalReport(
+      {
+        schemaVersion: 6,
+        timestamp: "2026-12-26T02:00:00Z",
+        trials: [
+          makeSyntheticTrial({
+            trialId: "i_bd_1",
+            condition: "I_upstream_execute_plus_win32_mbt_nontrap_opt",
+            trialIndex: 1,
+            coldStartupBreakdown: mkBreakdown(105, 95, 125),
+          }),
+        ],
+      },
+      { minRequiredPairs: 1 },
+    );
+    assert.equal(reaggBd.coldStartupBreakdownSummary.length, 1);
+    assert.equal(reaggBd.coldStartupBreakdownSummary[0]!.nodeClockMedians.devToolsReadyMs, 105);
+    assert.equal(reaggBd.coldStartupBreakdownSummary[0]!.browserClockMedians.deliveryPrepMs, 125);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

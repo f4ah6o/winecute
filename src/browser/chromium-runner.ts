@@ -592,22 +592,23 @@ export async function runSingleChromiumTrial(params: {
             try {
               if (params.enableStartupOpt) {
                 // Candidate startupOpt pipelines independent CDP setup commands on child worker attach
-                // without relaxing cache-disabled isolation or auto-attach coverage.
-                const setupCalls: Promise<unknown>[] = [
-                  cdp!.send("Network.enable", {}, childSid),
-                  cdp!.send("Runtime.enable", {}, childSid),
-                  cdp!.send(
+                // using Promise.allSettled so Network.setCacheDisabled always settles before resuming.
+                const setupCalls: Array<Promise<unknown>> = [
+                  cdp?.send("Network.enable", {}, childSid) ?? Promise.resolve(),
+                  cdp?.send("Runtime.enable", {}, childSid) ?? Promise.resolve(),
+                  cdp?.send(
                     "Target.setAutoAttach",
                     { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
                     childSid,
-                  ),
+                  ) ?? Promise.resolve(),
                 ];
                 if (params.cacheState === "cold") {
                   setupCalls.push(
-                    cdp!.send("Network.setCacheDisabled", { cacheDisabled: true }, childSid),
+                    cdp?.send("Network.setCacheDisabled", { cacheDisabled: true }, childSid) ??
+                      Promise.resolve(),
                   );
                 }
-                await Promise.all(setupCalls);
+                await Promise.allSettled(setupCalls);
               } else {
                 await cdp?.send("Network.enable", {}, childSid);
                 await cdp?.send("Runtime.enable", {}, childSid);
