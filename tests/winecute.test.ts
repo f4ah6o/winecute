@@ -12,6 +12,7 @@ import { SpecializedDeliveryAdapter, verifyPackedDir } from "../src/verify/verif
 import { runPeTrace, serializeTraceJsonl, parseTraceJsonlWithMeta } from "../src/trace/tracer.ts";
 import { runDiagnosticSuite } from "../src/bench/bench.ts";
 import { startDeliveryServer } from "../src/browser/delivery-server.ts";
+import { buildTestOnlyFaultDeltaMulDivWasm } from "../src/browser/chromium-runner.ts";
 import {
   judgeNegativeTest,
   judgeNormalTrial,
@@ -826,4 +827,110 @@ test("P0-B eval-judge rejects unrelated infra/timeout/wrong-status errors on eve
     server200Urls: [],
   });
   assert.equal(wrong404.passed, false);
+});
+
+test("Section 5 Win32 Wasm replacement judge rules and test-only fault-delta Wasm module", async () => {
+  // 1. Verify test-only fault-delta Wasm binary compiles cleanly with 0 imports and exports win32_mul_div
+  const faultWasm = buildTestOnlyFaultDeltaMulDivWasm();
+  const mod = await WebAssembly.compile(faultWasm);
+  assert.equal(WebAssembly.Module.imports(mod).length, 0);
+  const inst = new WebAssembly.Instance(mod, {});
+  const fn = inst.exports.win32_mul_div as (a: number, b: number, c: number) => number;
+  assert.equal(typeof fn, "function");
+  // Real MulDiv(3, 5, 2) === 8, while fault-delta returns ((3 ^ 5 ^ 2) + 1) === 5 !== 8
+  assert.notEqual(fn(3, 5, 2), 8);
+
+  // 2. Disconnected hook fails normal trial even when checksum matches
+  const oracle: ReferenceOracle = {
+    inputKey: "42:100000:a",
+    seed: 42,
+    iterations: 100000,
+    branch: "a",
+    exitCode: 0,
+    checksum: "0x672ca679",
+    muldivCalls: 100000,
+    doneMarkerSeen: true,
+    wineBin: "wine",
+    peSha256: "abc",
+  };
+  const goodStdout = [
+    "WINECUTE_PROBE_START TRIAL_ID=t_c SEED=42 ITERATIONS=100000 BRANCH=a",
+    "MULDIV_CALLS=100000",
+    "CHECKSUM=0x672ca679",
+    "WINECUTE_PROBE_DONE",
+  ].join("\n");
+  const disconnected = judgeNormalTrial(
+    {
+      trialId: "t_c",
+      condition: "C_upstream_execute_plus_win32_mbt",
+      cacheState: "cold",
+      branch: "a",
+      trialIndex: 1,
+      exitCode: 0,
+      timedOut: false,
+      workerErrors: [],
+      stdout: goodStdout,
+      failure: null,
+      firstResponseMs: 10,
+      serverTransfer: {
+        requests: 5,
+        okCount: 5,
+        notFoundCount: 0,
+        bytesSent: 1000,
+        filesServed: [],
+        filesNotFound: [],
+        fallbackToFullCount: 0,
+      },
+      muldivWasmCalls: 0,
+      expectedMuldivWasmCalls: 100000,
+      internalMulDivCalls: 0,
+      hookBound: false,
+      expectHookBound: true,
+    },
+    oracle,
+  );
+  assert.equal(disconnected.ok, false);
+  assert.ok(disconnected.reasons.some((r) => r.startsWith("MULDIV_WASM_CALLS_MISMATCH")));
+  assert.ok(disconnected.reasons.includes("HOOK_NOT_BOUND"));
+
+  // 3. Pre-commit fault negative test rejects non-zero delegations or unexpected return
+  const faultSpec = {
+    name: "win32_precommit_fault_zero_delegations",
+    expectSuccess: false,
+    expectedPhase: "guest_exec" as const,
+    expectedGuestExitCodeNonZero: true,
+    expectedGuestOutputSubstring: "WINECUTE_FAULT_PROBE_START",
+    forbidGuestOutputSubstring: "WINECUTE_FAULT_PROBE_UNEXPECTED_RETURN",
+    expectedExactFixtureMulDivCalls: 0,
+    expectedMaxTotalMulDivCalls: 0,
+    requireHookBound: true,
+  };
+  const faultLeakedCall = judgeNegativeTest(faultSpec, {
+    trialId: "neg_fault",
+    trialOk: false,
+    exitCode: 3221225477,
+    stdout: "WINECUTE_FAULT_PROBE_START\n",
+    failure: { phase: "guest_exec", errorCode: "GUEST_NON_ZERO_EXIT_3221225477", targetUrl: null, httpStatus: null, message: "crash" },
+    serverNotFoundUrls: [],
+    server200Urls: [],
+    fixtureMulDivCalls: 1,
+    internalMulDivCalls: 0,
+    hookBound: true,
+  });
+  assert.equal(faultLeakedCall.passed, false);
+  assert.ok(faultLeakedCall.reasons.some((r) => r.startsWith("FIXTURE_MULDIV_CALLS_MISMATCH")));
+
+  const faultClean = judgeNegativeTest(faultSpec, {
+    trialId: "neg_fault",
+    trialOk: false,
+    exitCode: 3221225477,
+    stdout: "WINECUTE_FAULT_PROBE_START\n",
+    failure: { phase: "guest_exec", errorCode: "GUEST_NON_ZERO_EXIT_3221225477", targetUrl: null, httpStatus: null, message: "crash" },
+    serverNotFoundUrls: [],
+    server200Urls: [],
+    fixtureMulDivCalls: 0,
+    internalMulDivCalls: 0,
+    hookBound: true,
+  });
+  assert.equal(faultClean.passed, true);
 });
