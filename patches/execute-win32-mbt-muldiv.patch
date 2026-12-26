@@ -1,7 +1,7 @@
 diff --git a/lib/kwemu/patches/0044-amd64-builtin-leaves.patch b/lib/kwemu/patches/0044-amd64-builtin-leaves.patch
 --- a/lib/kwemu/patches/0044-amd64-builtin-leaves.patch
 +++ b/lib/kwemu/patches/0044-amd64-builtin-leaves.patch
-@@ -3,7 +3,7 @@ index 7fed026f..4545335e 100644
+@@ -3,6 +3,6 @@ index 7fed026f..4545335e 100644
  --- a/src/x64/tier.zig
  +++ b/src/x64/tier.zig
 -@@ -548,2 +548,57 @@ export fn pulmu_ready_code(cpu_addr: u64, va: u64, len: u64) u64 {
@@ -9,7 +9,7 @@ diff --git a/lib/kwemu/patches/0044-amd64-builtin-leaves.patch b/lib/kwemu/patch
   }
  +// The embedding records the exact MOVABS/JMP stubs it linked and loaded.
  +// Only accept a warm, executable translation of both the stub and the
-@@ -57,15 +57,57 @@ index 7fed026f..4545335e 100644
+@@ -59,13 +59,55 @@ index 7fed026f..4545335e 100644
  +    return true;
  +}
  +
@@ -93,7 +93,7 @@ diff --git a/lib/process/core.c b/lib/process/core.c
  __attribute__((import_module("browser"),import_name("wow64Module")))
  extern unsigned wow64_module(unsigned op,unsigned handle,unsigned value,unsigned size);
  __attribute__((import_module("browser"),import_name("processRequest")))
-@@ -488,6 +504,105 @@ static uint64_t stack_argument(unsigned offset) {
+@@ -488,6 +504,104 @@ static uint64_t stack_argument(unsigned offset) {
          value |= (uint64_t)*translate(regs.gpr[4]+offset+i,READ) << (8*i);
      return value;
  }
@@ -198,7 +198,7 @@ diff --git a/lib/process/core.c b/lib/process/core.c
  WINE_IMPORT("_cputs") int wine_cputs(const char *);
  WINE_IMPORT("strchr") char *wine_strchr(const char *, int);
  WINE_IMPORT("RtlNtStatusToDosErrorNoTeb") uint32_t wine_error(uint32_t);
-@@ -4010,7 +4125,56 @@
+@@ -4010,7 +4124,56 @@
      if (regs.is_compat && breakpoint_opcode==0xcc && active->wow_leaf_gate) {
          const uint64_t cleanup=regs.rip-1-active->wow_leaf_gate;
          if (cleanup<=20 && !(cleanup&3)) return wow64_leaf_call((unsigned)cleanup);
@@ -258,7 +258,7 @@ diff --git a/lib/process/core.c b/lib/process/core.c
 diff --git a/lib/browser/run.js b/lib/browser/run.js
 --- a/lib/browser/run.js
 +++ b/lib/browser/run.js
-@@ -12,6 +12,37 @@ function isMappingLockedRPC(op) {
+@@ -12,6 +12,36 @@ function isMappingLockedRPC(op) {
  function runExecutable(module, file, write, options = {}) {
    const PAGE = 4096;
    let messageReply, networkReply;
@@ -295,7 +295,7 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
    // ws2_32 uses one pointer-width-independent request on both architectures.
    // The desktop receives only copied bytes and an isolated reply buffer.
    function guestNetwork(action, ptr) {
-@@ -4246,7 +4277,26 @@
+@@ -4246,7 +4276,26 @@
        copyGuestBytes(va,pixels);
        options.surface.present(hwnd >>> 0,pixels,overlay);
      },
@@ -322,21 +322,21 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
      loadLocaleNls() {
        if (!localeDataPath) return 0n;
        const file = readLibrary(localeDataPath);
-@@ -5038,5 +5088,6 @@
+@@ -5038,5 +5087,6 @@
      } finally { imageFile=null; }
      check(va, 'Invalid or unsupported image sections');
 +    if (!dll && !win32MbtMainEnd) { win32MbtMainStart = va; win32MbtMainEnd = va + BigInt(size); }
      function span(r, len) { check(r > 0 && r+len <= size, 'Invalid image RVA'); return r; }
      const read = (r,width) => core.gather(va,BigInt(span(r,width)),width);
      const u32 = r => Number(read(r,4)), u16 = r => Number(read(r,2));
-@@ -5088,5 +5139,6 @@
+@@ -5088,5 +5138,6 @@
        const ft=funcs ? span(u32(exp+28),funcs*4) : 0;
        const nativeNtdll = dll && path.split(/[\\/]/).at(-1).toLowerCase()==='ntdll.dll';
 +      const win32MbtKernelbase = dll && !!win32MbtMulDivFn && path.split(/[\\/]/).at(-1).toLowerCase()==='kernelbase.dll';
        // Only Wine's exact AMD64 stub ABI carries its private HWND selectors.
        // In particular, a native Windows win32u.dll is not a Wine service source.
        const win32u = dll && path.split(/[\\/]/).at(-1).toLowerCase()==='win32u.dll';
-@@ -5217,7 +5269,24 @@
+@@ -5217,7 +5268,24 @@
                if (label==='RtlInitNlsTables') nativeNlsInit=va+BigInt(target);
                if (label==='RtlResetRtlTranslations') nativeNlsReset=va+BigInt(target);
              }
@@ -362,7 +362,7 @@ diff --git a/lib/browser/run.js b/lib/browser/run.js
          }
        }
        // Native ntdll can call its own NT entry directly, without a PE import.
-@@ -5956,6 +6025,25 @@
+@@ -5956,6 +6024,25 @@
      options.execution?.releaseCpuLease?.();
      options.jit?.pulmu?.report(core,true);
      pulmuProcessor?.report?.(true);
