@@ -69,11 +69,27 @@ export interface TrialJudgmentInput {
     filesNotFound: string[];
     fallbackToFullCount: number;
   };
-  muldivWasmCalls: number;
+  muldivWasmCalls: number | null;
   expectedMuldivWasmCalls: number;
-  internalMulDivCalls?: number;
-  hookBound?: boolean;
+  internalMulDivCalls?: number | null;
+  hookBound?: boolean | null;
   expectHookBound?: boolean;
+  expectNonTrap?: boolean;
+  expectInt3PositiveControl?: boolean;
+  observerArmed?: boolean | null;
+  targetInt3Observed?: number | null;
+  unrelatedInt3Observed?: number | null;
+  kwemuEntryFallbacks?: number | null;
+  int3Traps?: number | null;
+  nonTrapCalls?: number | null;
+  entryByteBefore?: number | null;
+  entryByteAfterBind?: number | null;
+  entryByteAfterRun?: number | null;
+  entryPrologueBeforeHex?: string | null;
+  entryPrologueAfterBindHex?: string | null;
+  entryPrologueAfterRunHex?: string | null;
+  staleBindingDetected?: boolean | null;
+  schemaVersion?: number;
 }
 
 export interface TrialJudgment {
@@ -103,6 +119,12 @@ export interface NegativeTestExpectation {
   expectedExactChecksum?: string;
   requireHookBound?: boolean;
   requireNormalTrialReasonPrefix?: string;
+  expectedExactInt3Traps?: number;
+  expectedExactTargetInt3Observed?: number;
+  expectedExactKwemuEntryFallbacks?: number;
+  expectedExactNonTrapCalls?: number;
+  requireObserverArmed?: boolean;
+  forbidInt3EntryByte?: boolean;
 }
 
 export interface NegativeTestObservation {
@@ -119,16 +141,29 @@ export interface NegativeTestObservation {
   diagnosticProbePolicy?: string | null;
   branchASucceeded?: boolean;
   branchBSucceededOnNormal?: boolean;
-  fixtureMulDivCalls?: number;
-  internalMulDivCalls?: number;
-  attemptedMulDivCalls?: number;
-  handledMulDivCalls?: number;
-  committedMulDivCalls?: number;
-  failedMulDivCalls?: number;
-  delegatedMulDivCalls?: number;
+  fixtureMulDivCalls?: number | null;
+  internalMulDivCalls?: number | null;
+  attemptedMulDivCalls?: number | null;
+  handledMulDivCalls?: number | null;
+  committedMulDivCalls?: number | null;
+  failedMulDivCalls?: number | null;
+  delegatedMulDivCalls?: number | null;
   actualChecksum?: string | null;
-  hookBound?: boolean;
+  hookBound?: boolean | null;
   normalTrialReasons?: string[];
+  observerArmed?: boolean | null;
+  targetInt3Observed?: number | null;
+  unrelatedInt3Observed?: number | null;
+  kwemuEntryFallbacks?: number | null;
+  int3Traps?: number | null;
+  nonTrapCalls?: number | null;
+  entryByteBefore?: number | null;
+  entryByteAfterBind?: number | null;
+  entryByteAfterRun?: number | null;
+  entryPrologueBeforeHex?: string | null;
+  entryPrologueAfterBindHex?: string | null;
+  entryPrologueAfterRunHex?: string | null;
+  staleBindingDetected?: boolean | null;
 }
 
 export interface NegativeTestJudgment {
@@ -140,11 +175,23 @@ export interface NegativeTestJudgment {
   targetUrl: string | null;
   httpStatus: number | null;
   trialId: string;
-  fixtureMulDivCalls?: number;
-  internalMulDivCalls?: number;
-  committedMulDivCalls?: number;
-  delegatedMulDivCalls?: number;
-  hookBound?: boolean;
+  fixtureMulDivCalls?: number | null;
+  internalMulDivCalls?: number | null;
+  committedMulDivCalls?: number | null;
+  delegatedMulDivCalls?: number | null;
+  hookBound?: boolean | null;
+  observerArmed?: boolean | null;
+  targetInt3Observed?: number | null;
+  unrelatedInt3Observed?: number | null;
+  kwemuEntryFallbacks?: number | null;
+  int3Traps?: number | null;
+  nonTrapCalls?: number | null;
+  entryByteBefore?: number | null;
+  entryByteAfterBind?: number | null;
+  entryByteAfterRun?: number | null;
+  entryPrologueBeforeHex?: string | null;
+  entryPrologueAfterBindHex?: string | null;
+  entryPrologueAfterRunHex?: string | null;
 }
 
 export type PerfVerdict = "VALID" | "INVALID";
@@ -413,6 +460,14 @@ export function parseAndValidateProbeOutput(
   };
 }
 
+function isValidNonNegInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0;
+}
+
+function isValidByte(v: unknown): v is number {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 255;
+}
+
 export function judgeNormalTrial(
   trial: TrialJudgmentInput,
   oracle: ReferenceOracle | undefined,
@@ -447,7 +502,13 @@ export function judgeNormalTrial(
   if (unexpected404s.length > 0) {
     reasons.push(`UNEXPECTED_HTTP_404:${unexpected404s.join(",")}`);
   }
-  if (trial.muldivWasmCalls !== trial.expectedMuldivWasmCalls) {
+  if (trial.muldivWasmCalls === null || trial.muldivWasmCalls === undefined) {
+    if (trial.expectedMuldivWasmCalls > 0 || trial.expectHookBound === true || trial.expectNonTrap === true) {
+      reasons.push("MISSING_MULDIV_WASM_CALLS");
+    }
+  } else if (!isValidNonNegInt(trial.muldivWasmCalls)) {
+    reasons.push(`INVALID_MULDIV_WASM_CALLS:${String(trial.muldivWasmCalls)}`);
+  } else if (trial.muldivWasmCalls !== trial.expectedMuldivWasmCalls) {
     reasons.push(
       `MULDIV_WASM_CALLS_MISMATCH:expected=${trial.expectedMuldivWasmCalls}:actual=${trial.muldivWasmCalls}`,
     );
@@ -459,8 +520,123 @@ export function judgeNormalTrial(
     if (trial.hookBound === true) {
       reasons.push("UNEXPECTED_HOOK_BOUND");
     }
-    if ((trial.internalMulDivCalls ?? 0) > 0) {
-      reasons.push(`UNEXPECTED_INTERNAL_MULDIV_CALLS:${trial.internalMulDivCalls}`);
+    if (trial.internalMulDivCalls !== undefined && trial.internalMulDivCalls !== null) {
+      if (!isValidNonNegInt(trial.internalMulDivCalls)) {
+        reasons.push(`INVALID_INTERNAL_MULDIV_CALLS:${String(trial.internalMulDivCalls)}`);
+      } else if (trial.internalMulDivCalls > 0) {
+        reasons.push(`UNEXPECTED_INTERNAL_MULDIV_CALLS:${trial.internalMulDivCalls}`);
+      }
+    }
+  }
+  if (trial.staleBindingDetected === true) {
+    reasons.push("STALE_MODULE_BINDING_DETECTED");
+  }
+  if (trial.expectInt3PositiveControl === true) {
+    if (trial.observerArmed !== true) {
+      reasons.push("OBSERVER_NOT_ARMED");
+    }
+    if (trial.targetInt3Observed === undefined || trial.targetInt3Observed === null) {
+      reasons.push("MISSING_TARGET_INT3_OBSERVATION");
+    } else if (!isValidNonNegInt(trial.targetInt3Observed)) {
+      reasons.push(`INVALID_TARGET_INT3_COUNTER:${String(trial.targetInt3Observed)}`);
+    } else if (trial.targetInt3Observed < trial.expectedMuldivWasmCalls) {
+      reasons.push(
+        `POSITIVE_CONTROL_INT3_MISMATCH:expected_at_least=${trial.expectedMuldivWasmCalls}:actual=${trial.targetInt3Observed}`,
+      );
+    }
+  }
+  if (trial.expectNonTrap === true) {
+    if (typeof trial.schemaVersion === "number" && trial.schemaVersion < 5) {
+      reasons.push(`LEGACY_SCHEMA_NOT_OBSERVED:schemaVersion=${trial.schemaVersion}`);
+    }
+    if (trial.observerArmed !== true) {
+      reasons.push("OBSERVER_NOT_ARMED");
+    }
+    if (trial.targetInt3Observed === undefined || trial.targetInt3Observed === null) {
+      reasons.push("MISSING_TARGET_INT3_OBSERVATION");
+    } else if (!isValidNonNegInt(trial.targetInt3Observed)) {
+      reasons.push(`INVALID_TARGET_INT3_COUNTER:${String(trial.targetInt3Observed)}`);
+    } else if (trial.targetInt3Observed !== 0) {
+      reasons.push(`UNEXPECTED_TARGET_INT3_IN_KWEMU_ENTRY:${trial.targetInt3Observed}`);
+    }
+    if (trial.int3Traps === undefined || trial.int3Traps === null) {
+      reasons.push("MISSING_INT3_TRAPS_OBSERVATION");
+    } else if (!isValidNonNegInt(trial.int3Traps)) {
+      reasons.push(`INVALID_INT3_TRAPS_COUNTER:${String(trial.int3Traps)}`);
+    } else if (trial.int3Traps !== 0) {
+      reasons.push(`UNEXPECTED_INT3_TRAPS:${trial.int3Traps}`);
+    }
+    if (trial.nonTrapCalls === undefined || trial.nonTrapCalls === null) {
+      reasons.push("MISSING_NONTRAP_CALLS_OBSERVATION");
+    } else if (!isValidNonNegInt(trial.nonTrapCalls)) {
+      reasons.push(`INVALID_NONTRAP_CALLS_COUNTER:${String(trial.nonTrapCalls)}`);
+    } else if (trial.nonTrapCalls !== trial.expectedMuldivWasmCalls) {
+      reasons.push(
+        `NONTRAP_CALLS_MISMATCH:expected=${trial.expectedMuldivWasmCalls}:actual=${trial.nonTrapCalls}`,
+      );
+    }
+    if (trial.kwemuEntryFallbacks === undefined || trial.kwemuEntryFallbacks === null) {
+      reasons.push("MISSING_KWEMU_ENTRY_FALLBACKS_OBSERVATION");
+    } else if (!isValidNonNegInt(trial.kwemuEntryFallbacks)) {
+      reasons.push(`INVALID_KWEMU_ENTRY_FALLBACKS_COUNTER:${String(trial.kwemuEntryFallbacks)}`);
+    } else if (trial.kwemuEntryFallbacks !== 0) {
+      reasons.push(`UNEXPECTED_KWEMU_ENTRY_FALLBACKS:${trial.kwemuEntryFallbacks}`);
+    }
+    if (trial.entryByteBefore === undefined || trial.entryByteBefore === null) {
+      reasons.push("MISSING_NONTRAP_ENTRY_BYTE_BEFORE");
+    } else if (!isValidByte(trial.entryByteBefore)) {
+      reasons.push(`INVALID_ENTRY_BYTE_BEFORE:${String(trial.entryByteBefore)}`);
+    }
+    if (trial.entryByteAfterBind === undefined || trial.entryByteAfterBind === null) {
+      reasons.push("MISSING_NONTRAP_ENTRY_BYTE_AFTER_BIND");
+    } else if (!isValidByte(trial.entryByteAfterBind)) {
+      reasons.push(`INVALID_ENTRY_BYTE_AFTER_BIND:${String(trial.entryByteAfterBind)}`);
+    }
+    if (trial.entryByteAfterRun === undefined || trial.entryByteAfterRun === null) {
+      reasons.push("MISSING_NONTRAP_ENTRY_BYTE_AFTER_RUN");
+    } else if (!isValidByte(trial.entryByteAfterRun)) {
+      reasons.push(`INVALID_ENTRY_BYTE_AFTER_RUN:${String(trial.entryByteAfterRun)}`);
+    }
+    if (
+      isValidByte(trial.entryByteBefore) &&
+      isValidByte(trial.entryByteAfterBind) &&
+      isValidByte(trial.entryByteAfterRun)
+    ) {
+      if (
+        trial.entryByteBefore === 0xcc ||
+        trial.entryByteAfterBind === 0xcc ||
+        trial.entryByteAfterRun === 0xcc
+      ) {
+        reasons.push("UNEXPECTED_INT3_PATCH_IN_KWEMU_ENTRY");
+      }
+      if (
+        trial.entryByteBefore !== trial.entryByteAfterBind ||
+        trial.entryByteBefore !== trial.entryByteAfterRun
+      ) {
+        reasons.push(
+          `ENTRY_BYTE_MUTATED_IN_KWEMU_ENTRY:before=${trial.entryByteBefore}:afterBind=${trial.entryByteAfterBind}:afterRun=${trial.entryByteAfterRun}`,
+        );
+      }
+    }
+    if (
+      trial.entryPrologueBeforeHex !== undefined &&
+      trial.entryPrologueAfterBindHex !== undefined &&
+      trial.entryPrologueAfterRunHex !== undefined
+    ) {
+      if (
+        !trial.entryPrologueBeforeHex ||
+        !trial.entryPrologueAfterBindHex ||
+        !trial.entryPrologueAfterRunHex
+      ) {
+        reasons.push("MISSING_ENTRY_PROLOGUE_OBSERVATION");
+      } else if (
+        trial.entryPrologueBeforeHex !== trial.entryPrologueAfterBindHex ||
+        trial.entryPrologueBeforeHex !== trial.entryPrologueAfterRunHex
+      ) {
+        reasons.push(
+          `ENTRY_PROLOGUE_MUTATED_IN_KWEMU_ENTRY:before=${trial.entryPrologueBeforeHex}:afterBind=${trial.entryPrologueAfterBindHex}:afterRun=${trial.entryPrologueAfterRunHex}`,
+        );
+      }
     }
   }
 
@@ -562,34 +738,56 @@ export function judgeNegativeTest(
   }
 
   if (spec.expectedExactFixtureMulDivCalls !== undefined) {
-    const actualFixture = obs.fixtureMulDivCalls ?? 0;
-    if (actualFixture !== spec.expectedExactFixtureMulDivCalls) {
+    if (obs.fixtureMulDivCalls === undefined || obs.fixtureMulDivCalls === null) {
+      reasons.push("MISSING_FIXTURE_MULDIV_CALLS");
+    } else if (!isValidNonNegInt(obs.fixtureMulDivCalls)) {
+      reasons.push(`INVALID_FIXTURE_MULDIV_CALLS:${String(obs.fixtureMulDivCalls)}`);
+    } else if (obs.fixtureMulDivCalls !== spec.expectedExactFixtureMulDivCalls) {
       reasons.push(
-        `FIXTURE_MULDIV_CALLS_MISMATCH:expected=${spec.expectedExactFixtureMulDivCalls}:actual=${actualFixture}`,
+        `FIXTURE_MULDIV_CALLS_MISMATCH:expected=${spec.expectedExactFixtureMulDivCalls}:actual=${obs.fixtureMulDivCalls}`,
       );
     }
   }
   if (spec.expectedMaxTotalMulDivCalls !== undefined) {
-    const totalCalls = (obs.fixtureMulDivCalls ?? 0) + (obs.internalMulDivCalls ?? 0);
-    if (totalCalls > spec.expectedMaxTotalMulDivCalls) {
+    if (
+      obs.fixtureMulDivCalls === undefined ||
+      obs.fixtureMulDivCalls === null ||
+      obs.internalMulDivCalls === undefined ||
+      obs.internalMulDivCalls === null
+    ) {
+      reasons.push("MISSING_TOTAL_MULDIV_CALLS");
+    } else if (!isValidNonNegInt(obs.fixtureMulDivCalls) || !isValidNonNegInt(obs.internalMulDivCalls)) {
       reasons.push(
-        `TOTAL_MULDIV_CALLS_EXCEEDED:max=${spec.expectedMaxTotalMulDivCalls}:actual=${totalCalls}`,
+        `INVALID_TOTAL_MULDIV_CALLS:fixture=${String(obs.fixtureMulDivCalls)}:internal=${String(obs.internalMulDivCalls)}`,
       );
+    } else {
+      const totalCalls = obs.fixtureMulDivCalls + obs.internalMulDivCalls;
+      if (totalCalls > spec.expectedMaxTotalMulDivCalls) {
+        reasons.push(
+          `TOTAL_MULDIV_CALLS_EXCEEDED:max=${spec.expectedMaxTotalMulDivCalls}:actual=${totalCalls}`,
+        );
+      }
     }
   }
   if (spec.expectedExactCommitted !== undefined) {
-    const actualCommitted = obs.committedMulDivCalls ?? 0;
-    if (actualCommitted !== spec.expectedExactCommitted) {
+    if (obs.committedMulDivCalls === undefined || obs.committedMulDivCalls === null) {
+      reasons.push("MISSING_COMMITTED_MULDIV_CALLS");
+    } else if (!isValidNonNegInt(obs.committedMulDivCalls)) {
+      reasons.push(`INVALID_COMMITTED_MULDIV_CALLS:${String(obs.committedMulDivCalls)}`);
+    } else if (obs.committedMulDivCalls !== spec.expectedExactCommitted) {
       reasons.push(
-        `COMMITTED_MULDIV_MISMATCH:expected=${spec.expectedExactCommitted}:actual=${actualCommitted}`,
+        `COMMITTED_MULDIV_MISMATCH:expected=${spec.expectedExactCommitted}:actual=${obs.committedMulDivCalls}`,
       );
     }
   }
   if (spec.expectedExactDelegated !== undefined) {
-    const actualDelegated = obs.delegatedMulDivCalls ?? 0;
-    if (actualDelegated !== spec.expectedExactDelegated) {
+    if (obs.delegatedMulDivCalls === undefined || obs.delegatedMulDivCalls === null) {
+      reasons.push("MISSING_DELEGATED_MULDIV_CALLS");
+    } else if (!isValidNonNegInt(obs.delegatedMulDivCalls)) {
+      reasons.push(`INVALID_DELEGATED_MULDIV_CALLS:${String(obs.delegatedMulDivCalls)}`);
+    } else if (obs.delegatedMulDivCalls !== spec.expectedExactDelegated) {
       reasons.push(
-        `DELEGATED_MULDIV_MISMATCH:expected=${spec.expectedExactDelegated}:actual=${actualDelegated}`,
+        `DELEGATED_MULDIV_MISMATCH:expected=${spec.expectedExactDelegated}:actual=${obs.delegatedMulDivCalls}`,
       );
     }
   }
@@ -603,6 +801,91 @@ export function judgeNegativeTest(
   }
   if (spec.requireHookBound === true && obs.hookBound !== true) {
     reasons.push("EXPECTED_HOOK_BOUND_BUT_FALSE");
+  }
+  if (spec.requireObserverArmed === true && obs.observerArmed !== true) {
+    reasons.push("OBSERVER_NOT_ARMED");
+  }
+  if (spec.expectedExactTargetInt3Observed !== undefined) {
+    if (obs.targetInt3Observed === undefined || obs.targetInt3Observed === null) {
+      reasons.push("MISSING_TARGET_INT3_OBSERVATION");
+    } else if (!isValidNonNegInt(obs.targetInt3Observed)) {
+      reasons.push(`INVALID_TARGET_INT3_COUNTER:${String(obs.targetInt3Observed)}`);
+    } else if (obs.targetInt3Observed !== spec.expectedExactTargetInt3Observed) {
+      reasons.push(
+        `TARGET_INT3_OBSERVED_MISMATCH:expected=${spec.expectedExactTargetInt3Observed}:actual=${obs.targetInt3Observed}`,
+      );
+    }
+  }
+  if (spec.expectedExactKwemuEntryFallbacks !== undefined) {
+    if (obs.kwemuEntryFallbacks === undefined || obs.kwemuEntryFallbacks === null) {
+      reasons.push("MISSING_KWEMU_ENTRY_FALLBACKS_OBSERVATION");
+    } else if (!isValidNonNegInt(obs.kwemuEntryFallbacks)) {
+      reasons.push(`INVALID_KWEMU_ENTRY_FALLBACKS_COUNTER:${String(obs.kwemuEntryFallbacks)}`);
+    } else if (obs.kwemuEntryFallbacks !== spec.expectedExactKwemuEntryFallbacks) {
+      reasons.push(
+        `KWEMU_ENTRY_FALLBACKS_MISMATCH:expected=${spec.expectedExactKwemuEntryFallbacks}:actual=${obs.kwemuEntryFallbacks}`,
+      );
+    }
+  }
+  if (spec.expectedExactInt3Traps !== undefined) {
+    if (obs.int3Traps === undefined || obs.int3Traps === null) {
+      reasons.push("MISSING_INT3_TRAPS_OBSERVATION");
+    } else if (!isValidNonNegInt(obs.int3Traps)) {
+      reasons.push(`INVALID_INT3_TRAPS_COUNTER:${String(obs.int3Traps)}`);
+    } else if (obs.int3Traps !== spec.expectedExactInt3Traps) {
+      reasons.push(`INT3_TRAPS_MISMATCH:expected=${spec.expectedExactInt3Traps}:actual=${obs.int3Traps}`);
+    }
+  }
+  if (spec.expectedExactNonTrapCalls !== undefined) {
+    if (obs.nonTrapCalls === undefined || obs.nonTrapCalls === null) {
+      reasons.push("MISSING_NONTRAP_CALLS_OBSERVATION");
+    } else if (!isValidNonNegInt(obs.nonTrapCalls)) {
+      reasons.push(`INVALID_NONTRAP_CALLS_COUNTER:${String(obs.nonTrapCalls)}`);
+    } else if (obs.nonTrapCalls !== spec.expectedExactNonTrapCalls) {
+      reasons.push(
+        `NONTRAP_CALLS_MISMATCH:expected=${spec.expectedExactNonTrapCalls}:actual=${obs.nonTrapCalls}`,
+      );
+    }
+  }
+  if (spec.forbidInt3EntryByte === true) {
+    if (obs.entryByteBefore === undefined || obs.entryByteBefore === null) {
+      reasons.push("MISSING_ENTRY_BYTE_BEFORE");
+    } else if (!isValidByte(obs.entryByteBefore)) {
+      reasons.push(`INVALID_ENTRY_BYTE_BEFORE:${String(obs.entryByteBefore)}`);
+    }
+    if (obs.entryByteAfterBind === undefined || obs.entryByteAfterBind === null) {
+      reasons.push("MISSING_ENTRY_BYTE_AFTER_BIND");
+    } else if (!isValidByte(obs.entryByteAfterBind)) {
+      reasons.push(`INVALID_ENTRY_BYTE_AFTER_BIND:${String(obs.entryByteAfterBind)}`);
+    }
+    if (obs.entryByteAfterRun === undefined || obs.entryByteAfterRun === null) {
+      reasons.push("MISSING_ENTRY_BYTE_AFTER_RUN");
+    } else if (!isValidByte(obs.entryByteAfterRun)) {
+      reasons.push(`INVALID_ENTRY_BYTE_AFTER_RUN:${String(obs.entryByteAfterRun)}`);
+    }
+    if (
+      isValidByte(obs.entryByteBefore) &&
+      isValidByte(obs.entryByteAfterBind) &&
+      isValidByte(obs.entryByteAfterRun)
+    ) {
+      if (
+        obs.entryByteBefore === 0xcc ||
+        obs.entryByteAfterBind === 0xcc ||
+        obs.entryByteAfterRun === 0xcc
+      ) {
+        reasons.push(
+          `FORBIDDEN_INT3_BYTE_DETECTED:before=${obs.entryByteBefore}:afterBind=${obs.entryByteAfterBind}:afterRun=${obs.entryByteAfterRun}`,
+        );
+      }
+      if (
+        obs.entryByteBefore !== obs.entryByteAfterBind ||
+        obs.entryByteBefore !== obs.entryByteAfterRun
+      ) {
+        reasons.push(
+          `ENTRY_BYTE_MUTATED:before=${obs.entryByteBefore}:afterBind=${obs.entryByteAfterBind}:afterRun=${obs.entryByteAfterRun}`,
+        );
+      }
+    }
   }
 
   if (spec.requireConditionAPassed && !obs.conditionAPassed) {
@@ -639,6 +922,18 @@ export function judgeNegativeTest(
     committedMulDivCalls: obs.committedMulDivCalls,
     delegatedMulDivCalls: obs.delegatedMulDivCalls,
     hookBound: obs.hookBound,
+    observerArmed: obs.observerArmed,
+    targetInt3Observed: obs.targetInt3Observed,
+    unrelatedInt3Observed: obs.unrelatedInt3Observed,
+    kwemuEntryFallbacks: obs.kwemuEntryFallbacks,
+    int3Traps: obs.int3Traps,
+    nonTrapCalls: obs.nonTrapCalls,
+    entryByteBefore: obs.entryByteBefore,
+    entryByteAfterBind: obs.entryByteAfterBind,
+    entryByteAfterRun: obs.entryByteAfterRun,
+    entryPrologueBeforeHex: obs.entryPrologueBeforeHex,
+    entryPrologueAfterBindHex: obs.entryPrologueAfterBindHex,
+    entryPrologueAfterRunHex: obs.entryPrologueAfterRunHex,
   };
 }
 

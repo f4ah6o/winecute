@@ -152,6 +152,11 @@ export interface DeliveryServerOptions {
    */
   enableWin32MbtMulDivDirect?: boolean;
   /**
+   * Experimental opt-in non-trap (zero-INT3) dispatch fast-path (default OFF).
+   * Only active when both enableWin32MbtMulDiv and enableWin32MbtMulDivNonTrap are true.
+   */
+  enableWin32MbtMulDivNonTrap?: boolean;
+  /**
    * Test-only artificial response delay (ms) keyed by exact URL path (e.g. "/assets/kernelbase.dll").
    * Used only in automated unit tests for delayed-response, abort, and trial-boundary isolation.
    */
@@ -209,16 +214,8 @@ function buildBrowserHtml(): string {
     let firstResponseEpochMs = null;
     let deliveryPrepMs = null;
     let workerErrors = [];
-    let win32MbtStats = {
-      fixtureMulDivCalls: 0,
-      internalMulDivCalls: 0,
-      attempted: 0,
-      handled: 0,
-      committed: 0,
-      failed: 0,
-      delegated: 0,
-      hookBound: false,
-    };
+    let win32MbtStats = null;
+    const finiteOrNull = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
     window.addEventListener("error", (ev) => {
       workerErrors.push("window.error:" + String(ev.message || ev.error || "unknown"));
@@ -490,23 +487,44 @@ function buildBrowserHtml(): string {
 
       const runOptions = {
         baseURL: new URL("/assets/", document.baseURI),
+        onWin32MbtStats: (stats) => {
+          if (!stats || typeof stats !== "object") return;
+          win32MbtStats = {
+            dispatchMode: typeof stats.dispatchMode === "string" ? stats.dispatchMode : null,
+            observerArmed: typeof stats.observerArmed === "boolean" ? stats.observerArmed : null,
+            targetInt3Observed: finiteOrNull(stats.targetInt3Observed),
+            unrelatedInt3Observed: finiteOrNull(stats.unrelatedInt3Observed),
+            kwemuEntryFallbacks: finiteOrNull(stats.kwemuEntryFallbacks),
+            fixtureMulDivCalls: finiteOrNull(stats.fixtureMulDivCalls),
+            internalMulDivCalls: finiteOrNull(stats.internalMulDivCalls),
+            attempted: finiteOrNull(stats.attempted),
+            handled: finiteOrNull(stats.handled),
+            committed: finiteOrNull(stats.committed),
+            failed: finiteOrNull(stats.failed),
+            delegated: finiteOrNull(stats.delegated),
+            int3Traps: finiteOrNull(stats.int3Traps),
+            nonTrapCalls: finiteOrNull(stats.nonTrapCalls),
+            nonTrapMode: typeof stats.nonTrapMode === "boolean" ? stats.nonTrapMode : null,
+            entryByteBefore: finiteOrNull(stats.entryByteBefore),
+            entryByteAfterBind: finiteOrNull(stats.entryByteAfterBind),
+            entryByteAfterRun: finiteOrNull(stats.entryByteAfterRun),
+            entryPrologueBeforeHex:
+              typeof stats.entryPrologueBeforeHex === "string" ? stats.entryPrologueBeforeHex : null,
+            entryPrologueAfterBindHex:
+              typeof stats.entryPrologueAfterBindHex === "string" ? stats.entryPrologueAfterBindHex : null,
+            entryPrologueAfterRunHex:
+              typeof stats.entryPrologueAfterRunHex === "string" ? stats.entryPrologueAfterRunHex : null,
+            staleBindingDetected:
+              typeof stats.staleBindingDetected === "boolean" ? stats.staleBindingDetected : null,
+            hookBound: typeof stats.hookBound === "boolean" ? stats.hookBound : null,
+          };
+        },
       };
       if (cfg.enableWin32MbtMulDiv && win32MbtModule) {
         runOptions.win32MbtMulDiv = true;
         runOptions.win32MbtMulDivDirect = Boolean(cfg.enableWin32MbtMulDivDirect);
+        runOptions.win32MbtMulDivNonTrap = Boolean(cfg.enableWin32MbtMulDivNonTrap);
         runOptions.win32MbtModule = win32MbtModule;
-        runOptions.onWin32MbtStats = (stats) => {
-          win32MbtStats = {
-            fixtureMulDivCalls: Number(stats.fixtureMulDivCalls || 0),
-            internalMulDivCalls: Number(stats.internalMulDivCalls || 0),
-            attempted: Number(stats.attempted || 0),
-            handled: Number(stats.handled || 0),
-            committed: Number(stats.committed || 0),
-            failed: Number(stats.failed || 0),
-            delegated: Number(stats.delegated || 0),
-            hookBound: Boolean(stats.hookBound),
-          };
-        };
       }
 
       const guestStart = performance.now();
@@ -561,20 +579,20 @@ function buildBrowserHtml(): string {
         totalPageMs: guestEnd - navStart,
         eagerDllCount: eagerDlls.length,
         eagerDlls,
-        muldivWasmCalls: win32MbtStats.fixtureMulDivCalls,
-        fixtureMulDivCalls: win32MbtStats.fixtureMulDivCalls,
-        internalMulDivCalls: win32MbtStats.internalMulDivCalls,
+        muldivWasmCalls: win32MbtStats ? win32MbtStats.fixtureMulDivCalls : null,
+        fixtureMulDivCalls: win32MbtStats ? win32MbtStats.fixtureMulDivCalls : null,
+        internalMulDivCalls: win32MbtStats ? win32MbtStats.internalMulDivCalls : null,
         win32MbtStats,
-        hookBound: win32MbtStats.hookBound,
+        hookBound: win32MbtStats ? win32MbtStats.hookBound : null,
       };
       window.__WINECUTE_RESULT__ = result;
       statusEl.textContent = JSON.stringify({
         ok: result.ok,
         exitCode,
         firstResponseMs,
-        fixtureMulDivCalls: win32MbtStats.fixtureMulDivCalls,
-        internalMulDivCalls: win32MbtStats.internalMulDivCalls,
-        hookBound: win32MbtStats.hookBound,
+        fixtureMulDivCalls: win32MbtStats ? win32MbtStats.fixtureMulDivCalls : null,
+        internalMulDivCalls: win32MbtStats ? win32MbtStats.internalMulDivCalls : null,
+        hookBound: win32MbtStats ? win32MbtStats.hookBound : null,
       });
     }
 
@@ -610,11 +628,11 @@ function buildBrowserHtml(): string {
         totalPageMs: now - navStart,
         eagerDllCount: 0,
         eagerDlls: [],
-        muldivWasmCalls: win32MbtStats.fixtureMulDivCalls,
-        fixtureMulDivCalls: win32MbtStats.fixtureMulDivCalls,
-        internalMulDivCalls: win32MbtStats.internalMulDivCalls,
+        muldivWasmCalls: win32MbtStats ? win32MbtStats.fixtureMulDivCalls : null,
+        fixtureMulDivCalls: win32MbtStats ? win32MbtStats.fixtureMulDivCalls : null,
+        internalMulDivCalls: win32MbtStats ? win32MbtStats.internalMulDivCalls : null,
         win32MbtStats,
-        hookBound: win32MbtStats.hookBound,
+        hookBound: win32MbtStats ? win32MbtStats.hookBound : null,
       };
       window.__WINECUTE_RESULT__ = result;
       statusEl.textContent = JSON.stringify({ ok: false, failure });
@@ -910,6 +928,9 @@ export async function startDeliveryServer(
           enableWin32MbtMulDiv: Boolean(options.enableWin32MbtMulDiv),
           enableWin32MbtMulDivDirect: Boolean(
             options.enableWin32MbtMulDiv && options.enableWin32MbtMulDivDirect,
+          ),
+          enableWin32MbtMulDivNonTrap: Boolean(
+            options.enableWin32MbtMulDiv && options.enableWin32MbtMulDivNonTrap,
           ),
           win32WasmSha256,
         }),
