@@ -157,6 +157,13 @@ export interface DeliveryServerOptions {
    */
   enableWin32MbtMulDivNonTrap?: boolean;
   /**
+   * Experimental opt-in cold-startup pipeline optimization (default OFF).
+   * Parallelizes /win32_capabilities.json + /win32_mbt.wasm fetches and overlaps
+   * WebAssembly.compile(process.wasm) with DLL/Win32 asset fetches without relaxing
+   * any SHA-256, capability, or ABI verification before guest launch.
+   */
+  enableStartupOpt?: boolean;
+  /**
    * Test-only artificial response delay (ms) keyed by exact URL path (e.g. "/assets/kernelbase.dll").
    * Used only in automated unit tests for delayed-response, abort, and trial-boundary isolation.
    */
@@ -308,19 +315,24 @@ function buildBrowserHtml(): string {
     }
 
     async function run() {
+      const configStart = performance.now();
       const cfgRes = await fetch("/run-config.json");
       if (!cfgRes.ok) {
         throw new HarnessFailure("config_fetch", "HTTP_" + cfgRes.status, "/run-config.json", cfgRes.status, "Config fetch failed");
       }
       const cfg = await cfgRes.json();
+      const configFetchMs = performance.now() - configStart;
+      const enableStartupOpt = Boolean(cfg.enableStartupOpt);
       const omitFs = new Set((cfg.omitFromGuestFs || []).map((s) => s.toLowerCase()));
       const trialId = cfg.trialInput?.trialId || "default";
       const startMarkerRegex = new RegExp("WINECUTE_PROBE_START TRIAL_ID=" + trialId.replace(/[.*+?^$()|[\\]\\\\]/g, "\\\\$&") + "\\\\b");
 
       const expectedHashes = new Map();
       let eagerDlls = [];
+      let manifestFetchAndParseMs = 0;
 
       if (cfg.mode === "specialized") {
+        const manifestStart = performance.now();
         const manifestRes = await fetch("/manifest.v1.json");
         if (!manifestRes.ok) {
           throw new HarnessFailure(
@@ -369,6 +381,7 @@ function buildBrowserHtml(): string {
             eagerDlls.push(f.relativePath);
           }
         }
+        manifestFetchAndParseMs = performance.now() - manifestStart;
       } else {
         // Exact upstream disjukr/execute lib/browser/amd64-libraries.js eager preload list
         // (compiled into server-worker.js at build time, not served as a standalone file).
@@ -384,9 +397,34 @@ function buildBrowserHtml(): string {
 
       const verifyHashes = Boolean(cfg.verifyHashes);
       const processWasmSha = verifyHashes ? expectedHashes.get("process.wasm") : undefined;
+      const assetsBarrierStart = performance.now();
+      let processWasmFetchVerifyMs = null;
+      let processWasmCompileMs = null;
+      let win32CapFetchAndValidateMs = null;
+      let win32WasmFetchVerifyCompileMs = null;
+
+      const processWasmTask = (async () => {
+        const pFetchStart = performance.now();
+        const bytes = await fetchStrict("/assets/process.wasm", "asset_fetch", processWasmSha);
+        processWasmFetchVerifyMs = performance.now() - pFetchStart;
+        if (!enableStartupOpt) {
+          return { bytes, module: null };
+        }
+        // Candidate startupOpt overlaps WebAssembly.compile(process.wasm) with DLL/Win32 fetches
+        // only AFTER process.wasm SHA-256 verification has succeeded.
+        const pCompStart = performance.now();
+        let mod;
+        try {
+          mod = await WebAssembly.compile(bytes);
+        } catch (err) {
+          throw new HarnessFailure("wasm_compile", "WASM_COMPILE_ERROR", "/assets/process.wasm", 200, String(err));
+        }
+        processWasmCompileMs = performance.now() - pCompStart;
+        return { bytes, module: mod };
+      })();
 
       const fetchPromises = [
-        fetchStrict("/assets/process.wasm", "asset_fetch", processWasmSha),
+        processWasmTask,
         fetchStrict("/probe.exe", "asset_fetch", cfg.probeExeSha256),
         omitFs.has("probe_helper.dll")
           ? Promise.resolve(null)
@@ -405,49 +443,68 @@ function buildBrowserHtml(): string {
 
       const win32Promise = cfg.enableWin32MbtMulDiv
         ? (async () => {
-            const capBytes = await fetchStrict("/win32_capabilities.json", "win32_contract", undefined);
-            let contract;
-            try {
-              contract = JSON.parse(decoder.decode(capBytes));
-            } catch (err) {
-              throw new HarnessFailure(
-                "win32_contract",
-                "INVALID_WIN32_CAPABILITIES_JSON",
-                "/win32_capabilities.json",
-                200,
-                "Failed to parse /win32_capabilities.json: " + String(err),
+            const fetchAndValidateCap = async () => {
+              const capStart = performance.now();
+              const capBytes = await fetchStrict("/win32_capabilities.json", "win32_contract", undefined);
+              let contract;
+              try {
+                contract = JSON.parse(decoder.decode(capBytes));
+              } catch (err) {
+                throw new HarnessFailure(
+                  "win32_contract",
+                  "INVALID_WIN32_CAPABILITIES_JSON",
+                  "/win32_capabilities.json",
+                  200,
+                  "Failed to parse /win32_capabilities.json: " + String(err),
+                );
+              }
+              validateWin32CapabilitiesContract(contract);
+              win32CapFetchAndValidateMs = performance.now() - capStart;
+              return contract;
+            };
+
+            const fetchVerifyCompileWasm = async () => {
+              const wasmStart = performance.now();
+              const wasmBytes = await fetchStrict("/win32_mbt.wasm", "asset_fetch", cfg.win32WasmSha256);
+              let mod;
+              try {
+                mod = await WebAssembly.compile(wasmBytes);
+              } catch (err) {
+                throw new HarnessFailure("wasm_compile", "WIN32_WASM_COMPILE_ERROR", "/win32_mbt.wasm", 200, String(err));
+              }
+              if (WebAssembly.Module.imports(mod).length !== 0) {
+                throw new HarnessFailure(
+                  "win32_contract",
+                  "NON_ZERO_WASM_IMPORTS",
+                  "/win32_mbt.wasm",
+                  200,
+                  "win32_mbt.wasm requires non-zero imports",
+                );
+              }
+              const hasExport = WebAssembly.Module.exports(mod).some(
+                (e) => e.name === "win32_mul_div" && e.kind === "function",
               );
+              if (!hasExport) {
+                throw new HarnessFailure(
+                  "win32_contract",
+                  "MISSING_WIN32_MULDIV_EXPORT",
+                  "/win32_mbt.wasm",
+                  200,
+                  "win32_mbt.wasm missing win32_mul_div function export",
+                );
+              }
+              win32WasmFetchVerifyCompileMs = performance.now() - wasmStart;
+              return mod;
+            };
+
+            if (enableStartupOpt) {
+              // Parallelize independent capability contract + Wasm fetch/verify/compile;
+              // both MUST succeed before runProcessGroup launches.
+              const [, mod] = await Promise.all([fetchAndValidateCap(), fetchVerifyCompileWasm()]);
+              return mod;
             }
-            validateWin32CapabilitiesContract(contract);
-            const wasmBytes = await fetchStrict("/win32_mbt.wasm", "asset_fetch", cfg.win32WasmSha256);
-            let mod;
-            try {
-              mod = await WebAssembly.compile(wasmBytes);
-            } catch (err) {
-              throw new HarnessFailure("wasm_compile", "WIN32_WASM_COMPILE_ERROR", "/win32_mbt.wasm", 200, String(err));
-            }
-            if (WebAssembly.Module.imports(mod).length !== 0) {
-              throw new HarnessFailure(
-                "win32_contract",
-                "NON_ZERO_WASM_IMPORTS",
-                "/win32_mbt.wasm",
-                200,
-                "win32_mbt.wasm requires non-zero imports",
-              );
-            }
-            const hasExport = WebAssembly.Module.exports(mod).some(
-              (e) => e.name === "win32_mul_div" && e.kind === "function",
-            );
-            if (!hasExport) {
-              throw new HarnessFailure(
-                "win32_contract",
-                "MISSING_WIN32_MULDIV_EXPORT",
-                "/win32_mbt.wasm",
-                200,
-                "win32_mbt.wasm missing win32_mul_div function export",
-              );
-            }
-            return mod;
+            await fetchAndValidateCap();
+            return await fetchVerifyCompileWasm();
           })()
         : Promise.resolve(null);
 
@@ -456,13 +513,18 @@ function buildBrowserHtml(): string {
         Promise.all(dllPromises),
         win32Promise,
       ]);
-      const [processWasmBytes, probeBytes, helperBytes, branchBBytes] = coreAssets;
+      const assetsFetchAndVerifyMs = performance.now() - assetsBarrierStart;
+      const [processWasmResult, probeBytes, helperBytes, branchBBytes] = coreAssets;
 
-      let coreModule;
-      try {
-        coreModule = await WebAssembly.compile(processWasmBytes);
-      } catch (err) {
-        throw new HarnessFailure("wasm_compile", "WASM_COMPILE_ERROR", "/assets/process.wasm", 200, String(err));
+      let coreModule = processWasmResult.module;
+      if (!coreModule) {
+        const pCompStart = performance.now();
+        try {
+          coreModule = await WebAssembly.compile(processWasmResult.bytes);
+        } catch (err) {
+          throw new HarnessFailure("wasm_compile", "WASM_COMPILE_ERROR", "/assets/process.wasm", 200, String(err));
+        }
+        processWasmCompileMs = performance.now() - pCompStart;
       }
 
       const files = Object.create(null);
@@ -577,6 +639,27 @@ function buildBrowserHtml(): string {
         guestDurationMs: guestEnd - guestStart,
         guestExitEpochMs,
         totalPageMs: guestEnd - navStart,
+        browserBreakdown: {
+          clockDomain: "browser_main_performance_now",
+          configFetchMs,
+          manifestFetchAndParseMs,
+          assetsFetchAndVerifyMs,
+          processWasmFetchVerifyMs,
+          processWasmCompileMs,
+          win32CapFetchAndValidateMs,
+          win32WasmFetchVerifyCompileMs,
+          deliveryPrepMs,
+          firstResponseMs,
+          startupToFirstResponseMs:
+            deliveryPrepMs !== null && firstResponseMs !== null ? firstResponseMs - deliveryPrepMs : null,
+          guestDurationMs: guestEnd - guestStart,
+          totalPageMs: guestEnd - navStart,
+          overlaps: {
+            win32ParallelWithAssets: Boolean(cfg.enableWin32MbtMulDiv),
+            win32CapAndWasmParallel: Boolean(enableStartupOpt && cfg.enableWin32MbtMulDiv),
+            processWasmCompileOverlappedWithAssets: enableStartupOpt,
+          },
+        },
         eagerDllCount: eagerDlls.length,
         eagerDlls,
         muldivWasmCalls: win32MbtStats ? win32MbtStats.fixtureMulDivCalls : null,
@@ -932,6 +1015,7 @@ export async function startDeliveryServer(
           enableWin32MbtMulDivNonTrap: Boolean(
             options.enableWin32MbtMulDiv && options.enableWin32MbtMulDivNonTrap,
           ),
+          enableStartupOpt: Boolean(options.enableStartupOpt),
           win32WasmSha256,
         }),
         "utf8",

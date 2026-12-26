@@ -36,9 +36,10 @@ import {
   computeSameNConditionComparisons,
   normalizeTransferPathname,
   reaggregateEvalReport,
+  summarizeColdStartupBreakdowns,
   summarizeConditionGroups,
 } from "../src/browser/eval-stats.ts";
-import type { SweepTrialRecord, TrialStatsInput } from "../src/browser/eval-stats.ts";
+import type { ColdStartupBreakdown, SweepTrialRecord, TrialStatsInput } from "../src/browser/eval-stats.ts";
 import { main as runCli } from "../src/cli.ts";
 import {
   loadAndValidateCapabilities,
@@ -2028,4 +2029,151 @@ test("Round 7 PR A: balanced N-sweep schedule, per-round paired deltas (no negat
   assert.ok(badDiag.reasons.some((r) => r.startsWith("DIAG_MISSING_VALID_PAIR_COUNT")));
   assert.ok(badDiag.reasons.some((r) => r.startsWith("DIAG_SWEEP_TRIAL_COUNT_MISMATCH")));
   assert.ok(badDiag.reasons.includes("DIAG_MISSING_SAME_N_COMPARISONS"));
+});
+
+test("Round 7 PR B: startupOpt is strictly opt-in and coldStartupBreakdown keeps Node and Browser clock domains separated", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "winecute-r7b-"));
+  try {
+    const execOut = path.join(tmp, "exec");
+    mkdirSync(path.join(execOut, "assets"), { recursive: true });
+    writeFileSync(path.join(execOut, "process-group.js"), "export function runProcessGroup() {}");
+    const pePath = path.join(tmp, "probe.exe");
+    const helperPath = path.join(tmp, "probe_helper.dll");
+    writeFileSync(pePath, buildSyntheticPe64());
+    writeFileSync(helperPath, "HELPER");
+
+    // 1. Default server has enableStartupOpt = false
+    const srvOff = await startDeliveryServer({
+      mode: "full",
+      executeOutDir: execOut,
+      probeExePath: pePath,
+      probeHelperDllPath: helperPath,
+    });
+    try {
+      const cfgOff = (await (await fetch(`${srvOff.baseUrl}/run-config.json`)).json()) as {
+        enableStartupOpt: boolean;
+      };
+      assert.equal(cfgOff.enableStartupOpt, false);
+    } finally {
+      await srvOff.close();
+    }
+
+    // 2. Opt-in server exposes enableStartupOpt = true
+    const srvOn = await startDeliveryServer({
+      mode: "full",
+      executeOutDir: execOut,
+      probeExePath: pePath,
+      probeHelperDllPath: helperPath,
+      enableStartupOpt: true,
+    });
+    try {
+      const cfgOn = (await (await fetch(`${srvOn.baseUrl}/run-config.json`)).json()) as {
+        enableStartupOpt: boolean;
+      };
+      assert.equal(cfgOn.enableStartupOpt, true);
+    } finally {
+      await srvOn.close();
+    }
+
+    // 3. summarizeColdStartupBreakdowns aggregates eligible trials per clock domain without cross-clock subtraction
+    const mkBreakdown = (devReady: number, assetsMs: number, prepMs: number): ColdStartupBreakdown => ({
+      clockSeparationRule: "node_and_browser_clocks_are_never_subtracted_across_domains",
+      nodeClock: {
+        clockDomain: "node_perf_hooks_now",
+        chromeSpawnedMs: 2,
+        devToolsReadyMs: devReady,
+        cdpTargetListMs: devReady + 5,
+        cdpConnectedMs: devReady + 10,
+        cdpSetupDoneMs: devReady + 15,
+        navigateSentMs: devReady + 18,
+        workerAttachCount: 2,
+        workerAttachSetupMaxMs: 6,
+        resultObservedMs: devReady + 500,
+        networkSettleWaitMs: 80,
+        networkSettledMs: devReady + 580,
+      },
+      browserClock: {
+        clockDomain: "browser_main_performance_now",
+        configFetchMs: 3,
+        manifestFetchAndParseMs: 0,
+        assetsFetchAndVerifyMs: assetsMs,
+        processWasmFetchVerifyMs: 20,
+        processWasmCompileMs: 40,
+        win32CapFetchAndValidateMs: 2,
+        win32WasmFetchVerifyCompileMs: 12,
+        deliveryPrepMs: prepMs,
+        firstResponseMs: prepMs + 250,
+        startupToFirstResponseMs: 250,
+        guestDurationMs: 400,
+        totalPageMs: prepMs + 400,
+        overlaps: {
+          win32ParallelWithAssets: true,
+          win32CapAndWasmParallel: true,
+          processWasmCompileOverlappedWithAssets: true,
+          cdpWorkerAttachPipelined: true,
+        },
+      },
+    });
+
+    const summary = summarizeColdStartupBreakdowns([
+      {
+        condition: "I_upstream_execute_plus_win32_mbt_nontrap_opt",
+        cacheState: "cold",
+        ok: true,
+        perfVerdict: "VALID",
+        coldStartupBreakdown: mkBreakdown(100, 90, 120),
+      },
+      {
+        condition: "I_upstream_execute_plus_win32_mbt_nontrap_opt",
+        cacheState: "cold",
+        ok: true,
+        perfVerdict: "VALID",
+        coldStartupBreakdown: mkBreakdown(120, 110, 140),
+      },
+      // Invalid trial MUST be excluded from breakdown medians
+      {
+        condition: "I_upstream_execute_plus_win32_mbt_nontrap_opt",
+        cacheState: "cold",
+        ok: true,
+        perfVerdict: "INVALID",
+        coldStartupBreakdown: mkBreakdown(9999, 9999, 9999),
+      },
+    ]);
+    assert.equal(summary.length, 1);
+    assert.equal(summary[0]!.eligibleCount, 2);
+    assert.equal(summary[0]!.nodeClockMedians.devToolsReadyMs, 110);
+    assert.equal(summary[0]!.browserClockMedians.assetsFetchAndVerifyMs, 100);
+    assert.equal(summary[0]!.browserClockMedians.deliveryPrepMs, 130);
+    assert.equal(summary[0]!.overlaps?.win32CapAndWasmParallel, true);
+    assert.equal(summary[0]!.overlaps?.processWasmCompileOverlappedWithAssets, true);
+    assert.equal(summary[0]!.overlaps?.cdpWorkerAttachPipelined, true);
+
+    // 4. STANDARD_EFFECT_PAIRS computes G->I and A->I paired deltas cleanly
+    const pairTrials: TrialStatsInput[] = [
+      makeSyntheticTrial({ trialId: "a1", condition: "A_upstream_execute_standard", trialIndex: 1, totalWallClockMs: 700, firstResponseMs: 440, guestDurationMs: 420 }),
+      makeSyntheticTrial({ trialId: "g1", condition: "G_upstream_execute_plus_win32_mbt_nontrap", trialIndex: 1, totalWallClockMs: 790, firstResponseMs: 465, guestDurationMs: 410 }),
+      makeSyntheticTrial({ trialId: "i1", condition: "I_upstream_execute_plus_win32_mbt_nontrap_opt", trialIndex: 1, totalWallClockMs: 740, firstResponseMs: 430, guestDurationMs: 405 }),
+    ];
+    const pairs = computePairedEffectDecomposition(pairTrials, undefined, 1);
+    const gi = pairs.find(
+      (p) =>
+        p.fromCondition === "G_upstream_execute_plus_win32_mbt_nontrap" &&
+        p.toCondition === "I_upstream_execute_plus_win32_mbt_nontrap_opt",
+    )!;
+    assert.equal(gi.comparisonVerdict, "VALID");
+    assert.equal(gi.effectKind, "startup_opt_vs_nontrap");
+    assert.equal(gi.pairedWallClockMs.medianDelta, -50);
+    assert.equal(gi.pairedFirstResponseMs.medianDelta, -35);
+
+    const ai = pairs.find(
+      (p) =>
+        p.fromCondition === "A_upstream_execute_standard" &&
+        p.toCondition === "I_upstream_execute_plus_win32_mbt_nontrap_opt",
+    )!;
+    assert.equal(ai.comparisonVerdict, "VALID");
+    assert.equal(ai.effectKind, "nontrap_opt_vs_wine");
+    assert.equal(ai.pairedWallClockMs.medianDelta, 40);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
