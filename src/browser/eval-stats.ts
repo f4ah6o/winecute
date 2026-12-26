@@ -170,8 +170,8 @@ export interface TrialStatsInput {
   perfVerdict: "VALID" | "INVALID";
   perfInvalidReasons?: string[];
   checksum: string | null;
-  fixtureMulDivCalls: number;
-  internalMulDivCalls: number;
+  fixtureMulDivCalls: number | null;
+  internalMulDivCalls: number | null;
   deliveryPrepMs: number | null;
   firstResponseMs: number | null;
   guestDurationMs: number | null;
@@ -256,7 +256,10 @@ export interface EffectPairSpec {
     | "combined"
     | "patch_overhead_control"
     | "fastpath_vs_old"
-    | "fastpath_vs_wine";
+    | "fastpath_vs_wine"
+    | "nontrap_vs_wine"
+    | "nontrap_vs_int3"
+    | "nontrap_vs_old";
   note: string;
 }
 
@@ -396,6 +399,48 @@ export const STANDARD_EFFECT_PAIRS: ReadonlyArray<EffectPairSpec> = [
     toCondition: "F_winecute_delivery_plus_win32_mbt_direct",
     effectKind: "combined",
     note: "Combined delivery + direct fastpath effect vs A",
+  },
+  {
+    fromCondition: "G_upstream_execute_plus_win32_mbt_nontrap",
+    toCondition: "H_winecute_delivery_plus_win32_mbt_nontrap",
+    effectKind: "delivery",
+    note: "Delivery specialization effect (kwemu-entry dispatch ON)",
+  },
+  {
+    fromCondition: "A_upstream_execute_standard",
+    toCondition: "G_upstream_execute_plus_win32_mbt_nontrap",
+    effectKind: "nontrap_vs_wine",
+    note: "kwemu-entry Wasm dispatch vs original Wine MulDiv (standard delivery)",
+  },
+  {
+    fromCondition: "B_winecute_delivery",
+    toCondition: "H_winecute_delivery_plus_win32_mbt_nontrap",
+    effectKind: "nontrap_vs_wine",
+    note: "kwemu-entry Wasm dispatch vs original Wine MulDiv (specialized delivery)",
+  },
+  {
+    fromCondition: "E_upstream_execute_plus_win32_mbt_direct",
+    toCondition: "G_upstream_execute_plus_win32_mbt_nontrap",
+    effectKind: "nontrap_vs_int3",
+    note: "Total difference between kwemu-entry dispatch (G) and INT3-direct-Wasm (E) under standard delivery (includes dispatch path, JIT/tiering, and INT3 trap differences; does not isolate INT3 alone)",
+  },
+  {
+    fromCondition: "F_winecute_delivery_plus_win32_mbt_direct",
+    toCondition: "H_winecute_delivery_plus_win32_mbt_nontrap",
+    effectKind: "nontrap_vs_int3",
+    note: "Total difference between kwemu-entry dispatch (H) and INT3-direct-Wasm (F) under specialized delivery (includes dispatch path, JIT/tiering, and INT3 trap differences; does not isolate INT3 alone)",
+  },
+  {
+    fromCondition: "C_upstream_execute_plus_win32_mbt",
+    toCondition: "G_upstream_execute_plus_win32_mbt_nontrap",
+    effectKind: "nontrap_vs_old",
+    note: "kwemu-entry dispatch vs INT3 JS trampoline (standard delivery)",
+  },
+  {
+    fromCondition: "A_upstream_execute_standard",
+    toCondition: "H_winecute_delivery_plus_win32_mbt_nontrap",
+    effectKind: "combined",
+    note: "Combined delivery + kwemu-entry dispatch effect vs A",
   },
 ];
 
