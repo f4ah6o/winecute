@@ -193,6 +193,111 @@ export function judgePerformanceValidity(input: PerfValidityInput): PerfValidity
   };
 }
 
+export type DiagnosticsStatus = "PASS" | "FAIL" | "NOT_RUN";
+
+export interface DiagnosticsSweepPointInput {
+  condition: string;
+  iterations: number;
+  expectedMulDivCalls: number;
+  expectedTrialsPerPoint: number;
+  trials: number;
+  passCount: number;
+  validPerfCount: number;
+  medianGuestDurationMs: number | null;
+  medianTotalWallClockMs: number | null;
+  guestLoopOverZeroMs: number | null;
+  nsPerCall: number | null;
+  subTrialIds: string[];
+  subTrialFailures: string[];
+}
+
+export interface DiagnosticsCheckInput {
+  requested: boolean;
+  expectedConditions: string[];
+  expectedIterations: number[];
+  expectedTrialsPerPoint: number;
+  warmups: Array<{ key: string; ok: boolean; error: string | null }>;
+  points: DiagnosticsSweepPointInput[];
+}
+
+export interface DiagnosticsCheckResult {
+  status: DiagnosticsStatus;
+  passed: boolean | null;
+  reasons: string[];
+}
+
+export function judgeDiagnostics(input: DiagnosticsCheckInput): DiagnosticsCheckResult {
+  if (!input.requested) {
+    return { status: "NOT_RUN", passed: null, reasons: [] };
+  }
+  const reasons: string[] = [];
+
+  for (const w of input.warmups) {
+    if (!w.ok) {
+      reasons.push(`DIAG_WARMUP_FAILED:${w.key}:${w.error ?? "unknown"}`);
+    }
+  }
+
+  const seenPoints = new Set<string>();
+  const seenTrialIds = new Set<string>();
+  for (const pt of input.points) {
+    const pKey = `${pt.condition}:N${pt.iterations}`;
+    if (seenPoints.has(pKey)) {
+      reasons.push(`DIAG_DUPLICATE_POINT:${pKey}`);
+    }
+    seenPoints.add(pKey);
+
+    for (const tid of pt.subTrialIds) {
+      if (seenTrialIds.has(tid)) {
+        reasons.push(`DIAG_DUPLICATE_TRIAL:${tid}`);
+      }
+      seenTrialIds.add(tid);
+    }
+
+    if (pt.trials !== input.expectedTrialsPerPoint) {
+      reasons.push(
+        `DIAG_TRIAL_COUNT_MISMATCH:${pKey}:expected=${input.expectedTrialsPerPoint}:actual=${pt.trials}`,
+      );
+    }
+    if (pt.passCount !== pt.trials) {
+      reasons.push(`DIAG_TRIAL_FAILED:${pKey}:passed=${pt.passCount}/${pt.trials}`);
+    }
+    if (pt.validPerfCount !== pt.trials) {
+      reasons.push(`DIAG_PERF_INVALID:${pKey}:valid=${pt.validPerfCount}/${pt.trials}`);
+    }
+    for (const f of pt.subTrialFailures) {
+      reasons.push(`DIAG_SUBTRIAL_ERROR:${pKey}:${f}`);
+    }
+    if (pt.medianGuestDurationMs === null || !Number.isFinite(pt.medianGuestDurationMs)) {
+      reasons.push(`DIAG_NON_FINITE_GUEST_MS:${pKey}`);
+    }
+    if (pt.medianTotalWallClockMs === null || !Number.isFinite(pt.medianTotalWallClockMs)) {
+      reasons.push(`DIAG_NON_FINITE_WALL_MS:${pKey}`);
+    }
+    if (pt.guestLoopOverZeroMs === null || !Number.isFinite(pt.guestLoopOverZeroMs)) {
+      reasons.push(`DIAG_NON_FINITE_LOOP_DELTA:${pKey}`);
+    }
+    if (pt.iterations > 0 && (pt.nsPerCall === null || !Number.isFinite(pt.nsPerCall))) {
+      reasons.push(`DIAG_NON_FINITE_NS_PER_CALL:${pKey}`);
+    }
+  }
+
+  for (const cond of input.expectedConditions) {
+    for (const n of input.expectedIterations) {
+      const pKey = `${cond}:N${n}`;
+      if (!seenPoints.has(pKey)) {
+        reasons.push(`DIAG_MISSING_POINT:${pKey}`);
+      }
+    }
+  }
+
+  return {
+    status: reasons.length === 0 ? "PASS" : "FAIL",
+    passed: reasons.length === 0,
+    reasons,
+  };
+}
+
 export interface ScheduleCheckInput {
   expectedTrialKeys: string[];
   actualTrialKeys: string[];

@@ -5,6 +5,12 @@ import path from "node:path";
 import { sha256Bytes } from "../inventory/inventory.ts";
 import { verifyPackedDir } from "../verify/verifier.ts";
 import type { PackManifestV1 } from "../pack/packer.ts";
+import {
+  classifyTransferUrl,
+  computeExclusiveTransferBreakdown,
+  normalizeTransferPathname,
+} from "./eval-stats.ts";
+import type { TransferCategory } from "./eval-stats.ts";
 
 export type DeliveryMode = "full" | "specialized";
 
@@ -13,6 +19,8 @@ export interface HttpTransferRecord {
   trialId: string;
   method: string;
   url: string;
+  normalizedPath: string;
+  transferCategory: TransferCategory;
   status: number;
   plannedBodyBytes: number;
   finishedBodyBytes: number;
@@ -42,6 +50,14 @@ export interface ServerTransferSummary {
   bytesSent: number;
   variableControlBytes: number;
   fixedAssetFinishedBytes: number;
+  completedBodyBytes: number;
+  controlCompletedBytes: number;
+  asyncPulmuCompletedBytes: number;
+  otherAssetsCompletedBytes: number;
+  non200CompletedBytes: number;
+  inFlightPlannedBytes: number;
+  duplicateCompletedUrlCount: number;
+  classificationInvariantOk: boolean;
   crossTrialBleedCount: number;
   filesServed: string[];
   filesNotFound: string[];
@@ -774,6 +790,8 @@ export async function startDeliveryServer(
     pinnedTrialId?: string,
   ): void => {
     const urlPath = req.url ?? "/";
+    const normalizedPath = normalizeTransferPathname(urlPath);
+    const transferCategory = classifyTransferUrl(urlPath);
     const trialId = pinnedTrialId ?? currentTrialInput.trialId;
     const acceptedAtEpochMs = Date.now();
     const rec: HttpTransferRecord = {
@@ -781,6 +799,8 @@ export async function startDeliveryServer(
       trialId,
       method: req.method ?? "GET",
       url: urlPath,
+      normalizedPath,
+      transferCategory,
       status,
       plannedBodyBytes: body.byteLength,
       finishedBodyBytes: 0,
@@ -791,7 +811,7 @@ export async function startDeliveryServer(
       sourceKind: sourceKindForPolicy(policy),
       contentType,
       policy,
-      isVariableControlPayload: urlPath === "/run-config.json",
+      isVariableControlPayload: transferCategory === "control",
       timestampMs: acceptedAtEpochMs - startTime,
       acceptedAtEpochMs,
       finishedAtEpochMs: null,
@@ -1139,6 +1159,7 @@ export async function startDeliveryServer(
           filesNotFound.push(r.url);
         }
       }
+      const exclusive = computeExclusiveTransferBreakdown(scoped);
       return {
         trialId: targetTrialId,
         requests: scoped.length,
@@ -1152,6 +1173,14 @@ export async function startDeliveryServer(
         bytesSent: finishedBodyBytes,
         variableControlBytes,
         fixedAssetFinishedBytes: finishedBodyBytes - variableControlBytes,
+        completedBodyBytes: exclusive.completedBodyBytes,
+        controlCompletedBytes: exclusive.controlCompletedBytes,
+        asyncPulmuCompletedBytes: exclusive.asyncPulmuCompletedBytes,
+        otherAssetsCompletedBytes: exclusive.otherAssetsCompletedBytes,
+        non200CompletedBytes: exclusive.non200CompletedBytes,
+        inFlightPlannedBytes: exclusive.inFlightPlannedBytes,
+        duplicateCompletedUrlCount: exclusive.duplicateCompletedUrlCount,
+        classificationInvariantOk: exclusive.classificationInvariantOk,
         crossTrialBleedCount,
         filesServed,
         filesNotFound,

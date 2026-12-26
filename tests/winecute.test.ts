@@ -19,6 +19,7 @@ import {
 } from "../src/browser/chromium-runner.ts";
 import { referenceMulDiv } from "../src/browser/test-wasm.ts";
 import {
+  judgeDiagnostics,
   judgeNegativeTest,
   judgeNormalTrial,
   judgePerformanceValidity,
@@ -26,6 +27,15 @@ import {
   parseAndValidateProbeOutput,
 } from "../src/browser/eval-judge.ts";
 import type { ReferenceOracle } from "../src/browser/eval-judge.ts";
+import {
+  classifyTransferUrl,
+  computeExclusiveTransferBreakdown,
+  computePairedEffectDecomposition,
+  normalizeTransferPathname,
+  reaggregateEvalReport,
+  summarizeConditionGroups,
+} from "../src/browser/eval-stats.ts";
+import type { TrialStatsInput } from "../src/browser/eval-stats.ts";
 import { main as runCli } from "../src/cli.ts";
 import {
   loadAndValidateCapabilities,
@@ -1175,6 +1185,312 @@ test("Round 4 PR C: experimental direct Wasm-to-Wasm fastpath is strictly opt-in
     } finally {
       await srvDirect.close();
     }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function makeSyntheticTrial(overrides: Partial<TrialStatsInput> = {}): TrialStatsInput {
+  const baseRecords = overrides.serverTransfer?.records ?? [
+    {
+      url: "/run-config.json?trial=1",
+      status: 200,
+      plannedBodyBytes: 400,
+      finishedBodyBytes: 400,
+      completed: true,
+      aborted: false,
+      acceptedAtEpochMs: 10,
+      finishedAtEpochMs: 15,
+    },
+    {
+      url: "/assets/kernelbase.dll",
+      status: 200,
+      plannedBodyBytes: 500000,
+      finishedBodyBytes: 500000,
+      completed: true,
+      aborted: false,
+      acceptedAtEpochMs: 20,
+      finishedAtEpochMs: 40,
+    },
+  ];
+  const bd = computeExclusiveTransferBreakdown(baseRecords);
+  return {
+    trialId: "t_1",
+    condition: "A_upstream_execute_standard",
+    executeVariant: "patched_hook_disabled",
+    cacheState: "cold",
+    trialIndex: 1,
+    ok: true,
+    judgmentReasons: [],
+    perfVerdict: "VALID",
+    perfInvalidReasons: [],
+    checksum: "0xdeadbeef",
+    fixtureMulDivCalls: 0,
+    internalMulDivCalls: 0,
+    deliveryPrepMs: 10,
+    firstResponseMs: 50,
+    guestDurationMs: 200,
+    totalWallClockMs: 500,
+    networkSettledMs: 550,
+    serverTransfer: {
+      finishedBodyBytes: bd.completedBodyBytes,
+      variableControlBytes: bd.controlCompletedBytes,
+      fixedAssetFinishedBytes: bd.completedBodyBytes - bd.controlCompletedBytes,
+      completedBodyBytes: bd.completedBodyBytes,
+      controlCompletedBytes: bd.controlCompletedBytes,
+      asyncPulmuCompletedBytes: bd.asyncPulmuCompletedBytes,
+      otherAssetsCompletedBytes: bd.otherAssetsCompletedBytes,
+      classificationInvariantOk: bd.classificationInvariantOk,
+      records: baseRecords,
+    },
+    browserTransfer: {
+      encodedBytesWithHeaders: bd.completedBodyBytes + 200,
+      cachedRequests: 0,
+    },
+    ...overrides,
+  };
+}
+
+test("Round 5 PR A: mutually exclusive transfer classification handles query strings, refetches, non-200, aborted, and post-finish", () => {
+  assert.equal(normalizeTransferPathname("/run-config.json?trial=9&v=2"), "/run-config.json");
+  assert.equal(classifyTransferUrl("/run-config.json?trial=9"), "control");
+  assert.equal(classifyTransferUrl("/assets/pulmu-x86_64.bin?cache=1"), "asyncPulmu");
+  assert.equal(classifyTransferUrl("/assets/kernelbase.dll?v=1"), "otherAssets");
+
+  const records = [
+    // control
+    { url: "/run-config.json?t=1", status: 200, plannedBodyBytes: 420, finishedBodyBytes: 420, completed: true, aborted: false, finishedAtEpochMs: 10 },
+    // asyncPulmu with query string
+    { url: "/assets/pulmu-x86_64.bin?v=1", status: 200, plannedBodyBytes: 927954, finishedBodyBytes: 927954, completed: true, aborted: false, finishedAtEpochMs: 120 },
+    // otherAssets + duplicate refetch with different query string
+    { url: "/assets/kernelbase.dll?a=1", status: 200, plannedBodyBytes: 100000, finishedBodyBytes: 100000, completed: true, aborted: false, finishedAtEpochMs: 30 },
+    { url: "/assets/kernelbase.dll?a=2", status: 200, plannedBodyBytes: 100000, finishedBodyBytes: 100000, completed: true, aborted: false, finishedAtEpochMs: 60 },
+    // non-200 completed (must NOT enter completedBodyBytes)
+    { url: "/assets/d3d9.dll", status: 404, plannedBodyBytes: 50, finishedBodyBytes: 50, completed: true, aborted: false, finishedAtEpochMs: 40 },
+    // aborted 200 (must NOT enter completedBodyBytes)
+    { url: "/assets/user32.dll", status: 200, plannedBodyBytes: 80000, finishedBodyBytes: 0, completed: false, aborted: true, finishedAtEpochMs: null },
+    // still in-flight 200 (must NOT enter completedBodyBytes)
+    { url: "/assets/gdi32.dll", status: 200, plannedBodyBytes: 60000, finishedBodyBytes: 0, completed: false, aborted: false, finishedAtEpochMs: null },
+  ];
+
+  const full = computeExclusiveTransferBreakdown(records);
+  assert.equal(full.classificationInvariantOk, true);
+  assert.equal(full.completedRequests, 4);
+  assert.equal(full.controlCompletedBytes, 420);
+  assert.equal(full.asyncPulmuCompletedBytes, 927954);
+  assert.equal(full.otherAssetsCompletedBytes, 200000);
+  assert.equal(full.completedBodyBytes, 420 + 927954 + 200000);
+  assert.equal(full.non200CompletedBytes, 50);
+  assert.equal(full.abortedBodyBytes, 80000);
+  assert.equal(full.inFlightPlannedBytes, 60000);
+  assert.equal(full.duplicateCompletedUrlCount, 1);
+
+  // Cutoff before post-finish asyncPulmu excludes pulmu from that window
+  const beforePulmu = computeExclusiveTransferBreakdown(records, 80);
+  assert.equal(beforePulmu.classificationInvariantOk, true);
+  assert.equal(beforePulmu.asyncPulmuCompletedBytes, 0);
+  assert.equal(beforePulmu.completedBodyBytes, 420 + 200000);
+});
+
+test("Round 5 PR A: invalid/failed trials are excluded, all-invalid yields null (never 0), valid slow trials are retained", () => {
+  const trials: TrialStatsInput[] = [
+    // Valid slow trial (must NEVER be dropped as outlier)
+    makeSyntheticTrial({ trialId: "a_1", trialIndex: 1, guestDurationMs: 4200, totalWallClockMs: 5000 }),
+    makeSyntheticTrial({ trialId: "a_2", trialIndex: 2, guestDurationMs: 210, totalWallClockMs: 510 }),
+    // Extreme INVALID trial (must be excluded from summary and recorded in excludedTrials)
+    makeSyntheticTrial({
+      trialId: "a_3_bad",
+      trialIndex: 3,
+      ok: true,
+      perfVerdict: "INVALID",
+      perfInvalidReasons: ["CROSS_TRIAL_BLEED:1"],
+      guestDurationMs: 999999,
+      totalWallClockMs: 999999,
+    }),
+    // All-invalid group B (medians MUST be null, never 0)
+    makeSyntheticTrial({
+      trialId: "b_1_fail",
+      condition: "B_winecute_delivery",
+      trialIndex: 1,
+      ok: false,
+      judgmentReasons: ["CHECKSUM_MISMATCH"],
+      perfVerdict: "INVALID",
+      perfInvalidReasons: ["FUNCTIONAL_TRIAL_FAILED"],
+      guestDurationMs: null,
+      totalWallClockMs: 888,
+    }),
+  ];
+
+  const { summary, excludedTrials } = summarizeConditionGroups(trials);
+  assert.equal(excludedTrials.length, 2);
+  assert.equal(summary["A_upstream_execute_standard:cold"]!.comparisonEligibleCount, 2);
+  // Median of [210, 4200] is 2205 — proves valid slow trial was retained and 999999 invalid trial was excluded
+  assert.equal(summary["A_upstream_execute_standard:cold"]!.medianGuestDurationMs, 2205);
+
+  const bSum = summary["B_winecute_delivery:cold"]!;
+  assert.equal(bSum.comparisonEligibleCount, 0);
+  assert.equal(bSum.medianGuestDurationMs, null);
+  assert.equal(bSum.medianTotalWallClockMs, null);
+  assert.equal(bSum.medianCompletedBodyBytes, null);
+
+  // Paired comparison A->B has 0 valid pairs -> INVALID, all deltas null (never 0)
+  const pairs = computePairedEffectDecomposition(trials, undefined, 2);
+  const ab = pairs.find(
+    (p) => p.fromCondition === "A_upstream_execute_standard" && p.toCondition === "B_winecute_delivery",
+  )!;
+  assert.equal(ab.comparisonVerdict, "INVALID");
+  assert.equal(ab.validPairCount, 0);
+  assert.equal(ab.serverFinishedByteDelta, null);
+  assert.equal(ab.guestDurationMsDelta, null);
+});
+
+test("Round 5 PR A: paired decomposition drops one-sided missing/invalid pairs and separates one-sided asyncPulmu", () => {
+  const mkRecords = (withPulmu: boolean, otherBytes: number) => [
+    { url: "/run-config.json", status: 200, plannedBodyBytes: 400, finishedBodyBytes: 400, completed: true, aborted: false },
+    { url: "/assets/core.dll", status: 200, plannedBodyBytes: otherBytes, finishedBodyBytes: otherBytes, completed: true, aborted: false },
+    ...(withPulmu
+      ? [{ url: "/assets/pulmu-x86_64.bin", status: 200, plannedBodyBytes: 927954, finishedBodyBytes: 927954, completed: true, aborted: false }]
+      : []),
+  ];
+
+  const trials: TrialStatsInput[] = [];
+  // Rounds 1..3: A has asyncPulmu, C does NOT have asyncPulmu, C adds +5517 B (win32_mbt.wasm)
+  for (let r = 1; r <= 3; r++) {
+    trials.push(
+      makeSyntheticTrial({
+        trialId: `A_${r}`,
+        condition: "A_upstream_execute_standard",
+        trialIndex: r,
+        guestDurationMs: 200 + r * 10,
+        serverTransfer: {
+          finishedBodyBytes: 400 + 500000 + 927954,
+          variableControlBytes: 400,
+          fixedAssetFinishedBytes: 500000 + 927954,
+          records: mkRecords(true, 500000),
+        },
+      }),
+    );
+    trials.push(
+      makeSyntheticTrial({
+        trialId: `C_${r}`,
+        condition: "C_upstream_execute_plus_win32_mbt",
+        trialIndex: r,
+        guestDurationMs: 300 + r * 10,
+        serverTransfer: {
+          finishedBodyBytes: 400 + 505517,
+          variableControlBytes: 400,
+          fixedAssetFinishedBytes: 505517,
+          records: mkRecords(false, 505517),
+        },
+      }),
+    );
+  }
+  // Round 4: A exists, C is missing (one-sided missing pair -> dropped)
+  trials.push(
+    makeSyntheticTrial({
+      trialId: "A_4",
+      condition: "A_upstream_execute_standard",
+      trialIndex: 4,
+      guestDurationMs: 240,
+      serverTransfer: {
+        finishedBodyBytes: 400 + 500000 + 927954,
+        variableControlBytes: 400,
+        fixedAssetFinishedBytes: 500000 + 927954,
+        records: mkRecords(true, 500000),
+      },
+    }),
+  );
+
+  // With minRequiredPairs=3, 3 valid pairs pass and round 4 is dropped
+  const pairs3 = computePairedEffectDecomposition(trials, undefined, 3);
+  const ac3 = pairs3.find(
+    (p) => p.fromCondition === "A_upstream_execute_standard" && p.toCondition === "C_upstream_execute_plus_win32_mbt",
+  )!;
+  assert.equal(ac3.comparisonVerdict, "VALID");
+  assert.equal(ac3.validPairCount, 3);
+  assert.equal(ac3.droppedPairCount, 1);
+  assert.equal(ac3.pairedAsyncPulmuBytes.medianDelta, -927954);
+  assert.equal(ac3.pairedOtherAssetsExclPulmuBytes.medianDelta, 5517);
+  assert.equal(ac3.pairedTotalCompletedBytes.medianDelta, 5517 - 927954);
+  assert.equal(ac3.pairedGuestDurationMs.medianDelta, 100);
+  assert.ok(ac3.urlByteDiffs.some((d) => d.normalizedPath === "/assets/pulmu-x86_64.bin" && d.deltaBytes === -927954));
+
+  // With minRequiredPairs=4, 3 valid pairs -> INVALID
+  const pairs4 = computePairedEffectDecomposition(trials, undefined, 4);
+  const ac4 = pairs4.find(
+    (p) => p.fromCondition === "A_upstream_execute_standard" && p.toCondition === "C_upstream_execute_plus_win32_mbt",
+  )!;
+  assert.equal(ac4.comparisonVerdict, "INVALID");
+  assert.ok(ac4.invalidReasons.some((r) => r.startsWith("INSUFFICIENT_VALID_PAIRS")));
+});
+
+test("Round 5 PR A: judgeDiagnostics distinguishes NOT_RUN, PASS, and FAIL on N-sweep-only failures", () => {
+  const notRun = judgeDiagnostics({
+    requested: false,
+    expectedConditions: ["A"],
+    expectedIterations: [0, 1000],
+    expectedTrialsPerPoint: 2,
+    warmups: [],
+    points: [],
+  });
+  assert.equal(notRun.status, "NOT_RUN");
+  assert.equal(notRun.passed, null);
+
+  const failSweep = judgeDiagnostics({
+    requested: true,
+    expectedConditions: ["A"],
+    expectedIterations: [0, 1000],
+    expectedTrialsPerPoint: 2,
+    warmups: [{ key: "DIAG_A:warm", ok: false, error: "timeout" }],
+    points: [
+      {
+        condition: "A",
+        iterations: 0,
+        expectedMulDivCalls: 10,
+        expectedTrialsPerPoint: 2,
+        trials: 2,
+        passCount: 1,
+        validPerfCount: 1,
+        medianGuestDurationMs: 100,
+        medianTotalWallClockMs: 300,
+        guestLoopOverZeroMs: 0,
+        nsPerCall: null,
+        subTrialIds: ["diag_A_N0_1", "diag_A_N0_1"],
+        subTrialFailures: ["diag_A_N0_2:CHECKSUM_MISMATCH"],
+      },
+      // Missing N=1000 point!
+    ],
+  });
+  assert.equal(failSweep.status, "FAIL");
+  assert.equal(failSweep.passed, false);
+  assert.ok(failSweep.reasons.some((r) => r.startsWith("DIAG_WARMUP_FAILED")));
+  assert.ok(failSweep.reasons.some((r) => r.startsWith("DIAG_TRIAL_FAILED")));
+  assert.ok(failSweep.reasons.some((r) => r.startsWith("DIAG_DUPLICATE_TRIAL")));
+  assert.ok(failSweep.reasons.some((r) => r.startsWith("DIAG_MISSING_POINT:A:N1000")));
+});
+
+test("Round 5 PR A: CLI reaggregate re-computes paired stats from legacy schemaVersion 3 report JSON", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "winecute-reagg-"));
+  try {
+    const legacyReport = {
+      schemaVersion: 3,
+      timestamp: "2026-12-25T00:00:00Z",
+      trials: [
+        makeSyntheticTrial({ trialId: "a1", condition: "A_upstream_execute_standard", trialIndex: 1 }),
+        makeSyntheticTrial({ trialId: "b1", condition: "B_winecute_delivery", trialIndex: 1, guestDurationMs: 195 }),
+      ],
+    };
+    const inPath = path.join(tmp, "legacy_v3.json");
+    const outPath = path.join(tmp, "reagg.json");
+    writeFileSync(inPath, JSON.stringify(legacyReport));
+
+    const code = await runCli(["reaggregate", inPath, "--min-pairs", "1", "--out", outPath]);
+    assert.equal(code, 0);
+    const reagg = reaggregateEvalReport(legacyReport, { minRequiredPairs: 1 });
+    assert.equal(reagg.sourceSchemaVersion, 3);
+    assert.equal(reagg.allTransferInvariantsOk, true);
+    assert.equal(reagg.pairedEffectDecomposition[0]!.comparisonVerdict, "VALID");
+    assert.equal(reagg.pairedEffectDecomposition[0]!.pairedGuestDurationMs.medianDelta, -5);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
