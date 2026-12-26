@@ -160,6 +160,42 @@ jobs:
           path: /tmp/execute-out
           key: disjukr-execute-ubuntu24-${{ env.EXECUTE_PINNED_SHA }}-${{ env.EXECUTE_PATCH_TAG }}-${{ hashFiles('patches/execute-win32-mbt-muldiv.patch') }}
 
+      - name: Restore cached unmodified disjukr/execute control build
+        id: cache-execute-unmodified
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/execute-out-unmodified
+          key: disjukr-execute-ubuntu24-${{ env.EXECUTE_PINNED_SHA }}-unmodified
+
+      - name: Clone unmodified disjukr/execute at pinned SHA (read-only control)
+        if: steps.cache-execute-unmodified.outputs.cache-hit != 'true'
+        run: |
+          git clone https://github.com/disjukr/execute.git /tmp/disjukr-execute-unmodified
+          cd /tmp/disjukr-execute-unmodified
+          git checkout "$EXECUTE_PINNED_SHA"
+          git submodule update --init --recursive --depth 1
+
+      - name: Setup mise toolchain for unmodified disjukr/execute
+        if: steps.cache-execute-unmodified.outputs.cache-hit != 'true'
+        uses: jdx/mise-action@v2
+        with:
+          working_directory: /tmp/disjukr-execute-unmodified
+
+      - name: Build unmodified disjukr/execute control from source
+        if: steps.cache-execute-unmodified.outputs.cache-hit != 'true'
+        run: |
+          cd /tmp/disjukr-execute-unmodified
+          pnpm install --frozen-lockfile
+          time node lib/build.js --with-tests /tmp/execute-out-unmodified
+          ls -la /tmp/execute-out-unmodified
+
+      - name: Save unmodified disjukr/execute control cache immediately
+        if: steps.cache-execute-unmodified.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/execute-out-unmodified
+          key: disjukr-execute-ubuntu24-${{ env.EXECUTE_PINNED_SHA }}-unmodified
+
       - name: Install MinGW-w64 and Wine64
         run: |
           sudo apt-get update -qq
@@ -198,6 +234,7 @@ jobs:
           set +e
           ./bin/winecute browser-eval \
             --execute-out /tmp/execute-out \
+            --unmodified-execute-out /tmp/execute-out-unmodified \
             --pe fixtures/probe/probe.exe \
             --helper-dll fixtures/probe/probe_helper.dll \
             --branch-b-dll fixtures/probe/probe_branch_b.dll \
@@ -217,8 +254,10 @@ jobs:
               const r = JSON.parse(require("fs").readFileSync("/tmp/browser_eval_report.json", "utf8"));
               console.log("=== REFERENCE ORACLES ===");
               console.log(JSON.stringify(r.referenceOracles, null, 2));
-              console.log("=== CHROMIUM EXECUTE INTEGRATED A/B/C/D SUMMARY ===");
+              console.log("=== CHROMIUM EXECUTE INTEGRATED SUMMARY ===");
               console.log(JSON.stringify(r.summary, null, 2));
+              console.log("=== EFFECT DECOMPOSITION ===");
+              console.log(JSON.stringify(r.effectDecomposition, null, 2));
               console.log("=== WARMUPS ===");
               console.log(JSON.stringify(r.warmups, null, 2));
               console.log("=== ALL 10 NEGATIVE TESTS ===");

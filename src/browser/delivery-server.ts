@@ -9,13 +9,46 @@ import type { PackManifestV1 } from "../pack/packer.ts";
 export type DeliveryMode = "full" | "specialized";
 
 export interface HttpTransferRecord {
+  requestSeq: number;
+  trialId: string;
   method: string;
   url: string;
   status: number;
+  plannedBodyBytes: number;
+  finishedBodyBytes: number;
   bytesSent: number;
+  completed: boolean;
+  aborted: boolean;
+  sha256: string;
+  sourceKind: string;
   contentType: string;
   policy: string;
+  isVariableControlPayload: boolean;
   timestampMs: number;
+  acceptedAtEpochMs: number;
+  finishedAtEpochMs: number | null;
+}
+
+export interface ServerTransferSummary {
+  trialId: string;
+  requests: number;
+  okCount: number;
+  notFoundCount: number;
+  abortedCount: number;
+  inFlightCount: number;
+  plannedBodyBytes: number;
+  finishedBodyBytes: number;
+  abortedBodyBytes: number;
+  bytesSent: number;
+  variableControlBytes: number;
+  fixedAssetFinishedBytes: number;
+  crossTrialBleedCount: number;
+  filesServed: string[];
+  filesNotFound: string[];
+  filesAborted: string[];
+  filesInFlight: string[];
+  fallbackToFullCount: number;
+  records: HttpTransferRecord[];
 }
 
 export interface AssetProvenanceRecord {
@@ -70,6 +103,11 @@ export interface DeliveryServerOptions {
   win32WasmBytesOverride?: Buffer;
   win32CapabilitiesPath?: string;
   enableWin32MbtMulDiv?: boolean;
+  /**
+   * Test-only artificial response delay (ms) keyed by exact URL path (e.g. "/assets/kernelbase.dll").
+   * Used only in automated unit tests for delayed-response, abort, and trial-boundary isolation.
+   */
+  testDelayMsByUrl?: Record<string, number>;
 }
 
 export interface RunningDeliveryServer {
@@ -77,18 +115,10 @@ export interface RunningDeliveryServer {
   baseUrl: string;
   close: () => Promise<void>;
   setTrialInput: (input: { trialId: string; seed: number; iterations: number; branch: "a" | "b" }) => void;
-  getTransferLog: () => HttpTransferRecord[];
+  getTransferLog: (trialId?: string) => HttpTransferRecord[];
   resetTransferLog: () => void;
   getProvenance: () => AssetProvenanceRecord[];
-  summarizeTransfer: () => {
-    requests: number;
-    okCount: number;
-    notFoundCount: number;
-    bytesSent: number;
-    filesServed: string[];
-    filesNotFound: string[];
-    fallbackToFullCount: number;
-  };
+  summarizeTransfer: (trialId?: string) => ServerTransferSummary;
 }
 
 const CORE_ROOT_SCRIPTS = new Set([
@@ -128,6 +158,7 @@ function buildBrowserHtml(): string {
     const encoder = new TextEncoder();
     let stdout = "";
     let firstResponseMs = null;
+    let firstResponseEpochMs = null;
     let deliveryPrepMs = null;
     let workerErrors = [];
     let win32MbtStats = { fixtureMulDivCalls: 0, internalMulDivCalls: 0, hookBound: false };
@@ -428,11 +459,13 @@ function buildBrowserHtml(): string {
           // Chunk-safe detection of guest start marker with matching trialId
           if (firstResponseMs === null && startMarkerRegex.test(stdout)) {
             firstResponseMs = performance.now() - navStart;
+            firstResponseEpochMs = Date.now();
           }
         },
         runOptions,
       );
       const guestEnd = performance.now();
+      const guestExitEpochMs = Date.now();
 
       let failure = null;
       if (exitCode !== 0) {
@@ -459,7 +492,9 @@ function buildBrowserHtml(): string {
         stdout,
         deliveryPrepMs,
         firstResponseMs,
+        firstResponseEpochMs,
         guestDurationMs: guestEnd - guestStart,
+        guestExitEpochMs,
         totalPageMs: guestEnd - navStart,
         eagerDllCount: eagerDlls.length,
         eagerDlls,
@@ -505,7 +540,9 @@ function buildBrowserHtml(): string {
         stdout,
         deliveryPrepMs,
         firstResponseMs,
+        firstResponseEpochMs,
         guestDurationMs: null,
+        guestExitEpochMs: Date.now(),
         totalPageMs: now - navStart,
         eagerDllCount: 0,
         eagerDlls: [],
@@ -629,8 +666,22 @@ export async function startDeliveryServer(
   }
 
   const browserHtml = Buffer.from(buildBrowserHtml(), "utf8");
-  const transferLog: HttpTransferRecord[] = [];
+  const allTransferLog: HttpTransferRecord[] = [];
+  let activeTrialLog: HttpTransferRecord[] = [];
+  let activeTrialId = currentTrialInput.trialId;
+  let requestSeq = 0;
   const startTime = Date.now();
+  const delayMap = options.testDelayMsByUrl ?? {};
+
+  const sourceKindForPolicy = (policy: string): string => {
+    if (policy === "specialized-manifest") return "winecute_pack_manifest";
+    if (policy === "full-baseline") return "full_baseline";
+    if (policy === "win32-mbt-wasm") return "win32_mbt_wasm";
+    if (policy === "guest-pe") return "guest_pe";
+    if (policy === "guest-dll") return "guest_app_dll";
+    if (policy === "execute-root-script" || policy === "harness") return "execute_root_harness";
+    return policy;
+  };
 
   const sendResponse = (
     req: IncomingMessage,
@@ -640,28 +691,76 @@ export async function startDeliveryServer(
     body: Buffer,
     policy: string,
     extraHeaders?: Record<string, string>,
+    pinnedTrialId?: string,
   ): void => {
     const urlPath = req.url ?? "/";
-    res.writeHead(status, {
-      "Content-Type": contentType,
-      "Content-Length": String(body.byteLength),
-      "Cross-Origin-Opener-Policy": "same-origin",
-      "Cross-Origin-Embedder-Policy": "require-corp",
-      "Cross-Origin-Resource-Policy": "same-origin",
-      "Cache-Control": status === 200 ? cacheControl : "no-store",
-      "X-Winecute-Policy": policy,
-      ...extraHeaders,
-    });
-    res.end(body);
-    transferLog.push({
+    const trialId = pinnedTrialId ?? currentTrialInput.trialId;
+    const acceptedAtEpochMs = Date.now();
+    const rec: HttpTransferRecord = {
+      requestSeq: ++requestSeq,
+      trialId,
       method: req.method ?? "GET",
       url: urlPath,
       status,
-      bytesSent: body.byteLength,
+      plannedBodyBytes: body.byteLength,
+      finishedBodyBytes: 0,
+      bytesSent: 0,
+      completed: false,
+      aborted: false,
+      sha256: sha256Bytes(body),
+      sourceKind: sourceKindForPolicy(policy),
       contentType,
       policy,
-      timestampMs: Date.now() - startTime,
+      isVariableControlPayload: urlPath === "/run-config.json",
+      timestampMs: acceptedAtEpochMs - startTime,
+      acceptedAtEpochMs,
+      finishedAtEpochMs: null,
+    };
+    allTransferLog.push(rec);
+    if (trialId === activeTrialId) {
+      activeTrialLog.push(rec);
+    }
+
+    res.once("finish", () => {
+      rec.completed = true;
+      rec.finishedBodyBytes = body.byteLength;
+      rec.bytesSent = body.byteLength;
+      rec.finishedAtEpochMs = Date.now();
     });
+    res.once("close", () => {
+      if (!res.writableFinished) {
+        rec.aborted = true;
+        rec.finishedAtEpochMs = Date.now();
+      }
+    });
+
+    const writeNow = (): void => {
+      if (res.destroyed || req.destroyed) {
+        rec.aborted = true;
+        rec.finishedAtEpochMs = Date.now();
+        return;
+      }
+      res.writeHead(status, {
+        "Content-Type": contentType,
+        "Content-Length": String(body.byteLength),
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Cross-Origin-Embedder-Policy": "require-corp",
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "Cache-Control": status === 200 ? cacheControl : "no-store",
+        "X-Winecute-Policy": policy,
+        "X-Winecute-Trial-Id": trialId,
+        ...extraHeaders,
+      });
+      res.end(body);
+    };
+
+    const delayMs = delayMap[urlPath] ?? 0;
+    if (delayMs > 0) {
+      const timer = setTimeout(writeNow, delayMs);
+      res.once("close", () => clearTimeout(timer));
+    } else {
+      writeNow();
+    }
   };
 
   const maybeCorrupt = (name: string, buf: Buffer): Buffer => {
@@ -679,11 +778,21 @@ export async function startDeliveryServer(
   };
 
   const server: Server = createServer((req, res) => {
+    // Pin trialId at request acceptance so resets or late arrivals never bleed across trials
+    const acceptedTrialId = currentTrialInput.trialId;
+    const respond = (
+      status: number,
+      contentType: string,
+      body: Buffer,
+      policy: string,
+      extraHeaders?: Record<string, string>,
+    ): void => sendResponse(req, res, status, contentType, body, policy, extraHeaders, acceptedTrialId);
+
     const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
     const pathname = decodeURIComponent(parsedUrl.pathname);
 
     if (pathname === "/" || pathname === "/index.html") {
-      sendResponse(req, res, 200, "text/html; charset=utf-8", browserHtml, "harness");
+      respond(200, "text/html; charset=utf-8", browserHtml, "harness");
       return;
     }
 
@@ -703,7 +812,7 @@ export async function startDeliveryServer(
         }),
         "utf8",
       );
-      sendResponse(req, res, 200, "application/json; charset=utf-8", payload, "config", {
+      respond(200, "application/json; charset=utf-8", payload, "config", {
         "Cache-Control": "no-store",
       });
       return;
@@ -711,9 +820,7 @@ export async function startDeliveryServer(
 
     if (pathname === "/manifest.v1.json") {
       if (options.mode !== "specialized") {
-        sendResponse(
-          req,
-          res,
+        respond(
           404,
           "text/plain; charset=utf-8",
           Buffer.from("Not in specialized mode"),
@@ -724,15 +831,13 @@ export async function startDeliveryServer(
       const body = options.corruptManifest
         ? Buffer.from("{CORRUPT_MANIFEST_JSON", "utf8")
         : Buffer.from(manifestRaw, "utf8");
-      sendResponse(req, res, 200, "application/json; charset=utf-8", body, "manifest");
+      respond(200, "application/json; charset=utf-8", body, "manifest");
       return;
     }
 
     if (pathname === "/win32_capabilities.json") {
       if (!win32CapabilitiesRaw || omitSet.has("win32_capabilities.json")) {
-        sendResponse(
-          req,
-          res,
+        respond(
           404,
           "text/plain; charset=utf-8",
           Buffer.from("win32_capabilities.json unavailable"),
@@ -743,24 +848,22 @@ export async function startDeliveryServer(
       const body = options.corruptWin32Capabilities
         ? Buffer.from(JSON.stringify({ schemaVersion: 1, capabilities: [] }), "utf8")
         : Buffer.from(win32CapabilitiesRaw, "utf8");
-      sendResponse(req, res, 200, "application/json; charset=utf-8", body, "win32-capabilities");
+      respond(200, "application/json; charset=utf-8", body, "win32-capabilities");
       return;
     }
 
     if (pathname === "/probe.exe") {
       if (omitSet.has("probe.exe")) {
-        sendResponse(req, res, 404, "text/plain; charset=utf-8", Buffer.from("Omitted probe.exe"), "omitted-404");
+        respond(404, "text/plain; charset=utf-8", Buffer.from("Omitted probe.exe"), "omitted-404");
         return;
       }
-      sendResponse(req, res, 200, "application/octet-stream", maybeCorrupt("probe.exe", probeExeBytes), "guest-pe");
+      respond(200, "application/octet-stream", maybeCorrupt("probe.exe", probeExeBytes), "guest-pe");
       return;
     }
 
     if (pathname === "/probe_helper.dll") {
       if (omitSet.has("probe_helper.dll")) {
-        sendResponse(
-          req,
-          res,
+        respond(
           404,
           "text/plain; charset=utf-8",
           Buffer.from("Omitted probe_helper.dll"),
@@ -768,9 +871,7 @@ export async function startDeliveryServer(
         );
         return;
       }
-      sendResponse(
-        req,
-        res,
+      respond(
         200,
         "application/octet-stream",
         maybeCorrupt("probe_helper.dll", probeHelperBytes),
@@ -781,9 +882,7 @@ export async function startDeliveryServer(
 
     if (pathname === "/probe_branch_b.dll") {
       if (!probeBranchBBytes || omitSet.has("probe_branch_b.dll")) {
-        sendResponse(
-          req,
-          res,
+        respond(
           404,
           "text/plain; charset=utf-8",
           Buffer.from("Omitted probe_branch_b.dll"),
@@ -791,9 +890,7 @@ export async function startDeliveryServer(
         );
         return;
       }
-      sendResponse(
-        req,
-        res,
+      respond(
         200,
         "application/octet-stream",
         maybeCorrupt("probe_branch_b.dll", probeBranchBBytes),
@@ -804,9 +901,7 @@ export async function startDeliveryServer(
 
     if (pathname === "/win32_mbt.wasm") {
       if (!win32WasmBytes || omitSet.has("win32_mbt.wasm")) {
-        sendResponse(
-          req,
-          res,
+        respond(
           404,
           "text/plain; charset=utf-8",
           Buffer.from("win32_mbt.wasm unavailable"),
@@ -814,9 +909,7 @@ export async function startDeliveryServer(
         );
         return;
       }
-      sendResponse(
-        req,
-        res,
+      respond(
         200,
         "application/wasm",
         maybeCorrupt("win32_mbt.wasm", win32WasmBytes),
@@ -831,7 +924,7 @@ export async function startDeliveryServer(
       const fullPath = path.resolve(executeOutAbs, rootName);
       if (fullPath.startsWith(executeOutAbs + path.sep) && existsSync(fullPath)) {
         const body = readFileSync(fullPath);
-        sendResponse(req, res, 200, contentTypeFor(rootName), body, "execute-root-script");
+        respond(200, contentTypeFor(rootName), body, "execute-root-script");
         return;
       }
     }
@@ -840,13 +933,13 @@ export async function startDeliveryServer(
     if (pathname.startsWith("/assets/")) {
       const relAsset = pathname.slice("/assets/".length);
       if (relAsset.includes("..") || relAsset.includes("\\") || relAsset.length === 0) {
-        sendResponse(req, res, 400, "text/plain; charset=utf-8", Buffer.from("Invalid asset path"), "invalid-path");
+        respond(400, "text/plain; charset=utf-8", Buffer.from("Invalid asset path"), "invalid-path");
         return;
       }
       const lowerRel = relAsset.toLowerCase();
       const baseName = lowerRel.split("/").pop() ?? lowerRel;
       if (omitSet.has(lowerRel) || omitSet.has(baseName)) {
-        sendResponse(req, res, 404, "text/plain; charset=utf-8", Buffer.from(`Omitted: ${relAsset}`), "omitted-404");
+        respond(404, "text/plain; charset=utf-8", Buffer.from(`Omitted: ${relAsset}`), "omitted-404");
         return;
       }
 
@@ -854,9 +947,7 @@ export async function startDeliveryServer(
         // STRICT: NEVER fall back to executeOutDir! Serve ONLY from packed manifest files.
         const packedPath = allowedSpecializedAssets?.get(lowerRel);
         if (!packedPath || !existsSync(packedPath)) {
-          sendResponse(
-            req,
-            res,
+          respond(
             404,
             "text/plain; charset=utf-8",
             Buffer.from(`Excluded by winecute manifest: ${relAsset}`),
@@ -866,7 +957,7 @@ export async function startDeliveryServer(
         }
         const rawBody = readFileSync(packedPath);
         const body = maybeCorrupt(relAsset, rawBody);
-        sendResponse(req, res, 200, contentTypeFor(relAsset), body, "specialized-manifest", {
+        respond(200, contentTypeFor(relAsset), body, "specialized-manifest", {
           "X-Winecute-Sha256": sha256Bytes(rawBody),
         });
         return;
@@ -875,15 +966,15 @@ export async function startDeliveryServer(
       // Condition A/C (upstream Execute full baseline assets)
       const fullPath = path.resolve(assetsRootAbs, relAsset);
       if (!fullPath.startsWith(assetsRootAbs + path.sep) || !existsSync(fullPath)) {
-        sendResponse(req, res, 404, "text/plain; charset=utf-8", Buffer.from(`Not found: ${relAsset}`), "not-found-404");
+        respond(404, "text/plain; charset=utf-8", Buffer.from(`Not found: ${relAsset}`), "not-found-404");
         return;
       }
       const body = maybeCorrupt(relAsset, readFileSync(fullPath));
-      sendResponse(req, res, 200, contentTypeFor(relAsset), body, "full-baseline");
+      respond(200, contentTypeFor(relAsset), body, "full-baseline");
       return;
     }
 
-    sendResponse(req, res, 404, "text/plain; charset=utf-8", Buffer.from("Not found"), "not-found-404");
+    respond(404, "text/plain; charset=utf-8", Buffer.from("Not found"), "not-found-404");
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -908,22 +999,57 @@ export async function startDeliveryServer(
       }),
     setTrialInput: (input) => {
       currentTrialInput = input;
+      activeTrialId = input.trialId;
+      activeTrialLog = allTransferLog.filter((r) => r.trialId === activeTrialId);
     },
-    getTransferLog: () => [...transferLog],
+    getTransferLog: (trialId) => {
+      if (trialId !== undefined) {
+        return allTransferLog.filter((r) => r.trialId === trialId).map((r) => ({ ...r }));
+      }
+      return activeTrialLog.map((r) => ({ ...r }));
+    },
     resetTransferLog: () => {
-      transferLog.length = 0;
+      activeTrialLog = [];
     },
     getProvenance: () => [...provenance],
-    summarizeTransfer: () => {
+    summarizeTransfer: (trialId) => {
+      const targetTrialId = trialId ?? activeTrialId;
+      const scoped = trialId !== undefined
+        ? allTransferLog.filter((r) => r.trialId === targetTrialId)
+        : activeTrialLog;
       let okCount = 0;
       let notFoundCount = 0;
-      let bytesSent = 0;
+      let abortedCount = 0;
+      let inFlightCount = 0;
+      let plannedBodyBytes = 0;
+      let finishedBodyBytes = 0;
+      let abortedBodyBytes = 0;
+      let variableControlBytes = 0;
+      let crossTrialBleedCount = 0;
       const filesServed: string[] = [];
       const filesNotFound: string[] = [];
-      for (const r of transferLog) {
+      const filesAborted: string[] = [];
+      const filesInFlight: string[] = [];
+      for (const r of scoped) {
+        if (r.trialId !== targetTrialId) {
+          crossTrialBleedCount++;
+        }
         if (r.status === 200) {
           okCount++;
-          bytesSent += r.bytesSent;
+          plannedBodyBytes += r.plannedBodyBytes;
+          if (r.completed) {
+            finishedBodyBytes += r.finishedBodyBytes;
+            if (r.isVariableControlPayload) {
+              variableControlBytes += r.finishedBodyBytes;
+            }
+          } else if (r.aborted) {
+            abortedCount++;
+            abortedBodyBytes += r.plannedBodyBytes;
+            filesAborted.push(r.url);
+          } else {
+            inFlightCount++;
+            filesInFlight.push(r.url);
+          }
           filesServed.push(r.url);
         } else if (r.status === 404) {
           notFoundCount++;
@@ -931,13 +1057,25 @@ export async function startDeliveryServer(
         }
       }
       return {
-        requests: transferLog.length,
+        trialId: targetTrialId,
+        requests: scoped.length,
         okCount,
         notFoundCount,
-        bytesSent,
+        abortedCount,
+        inFlightCount,
+        plannedBodyBytes,
+        finishedBodyBytes,
+        abortedBodyBytes,
+        bytesSent: finishedBodyBytes,
+        variableControlBytes,
+        fixedAssetFinishedBytes: finishedBodyBytes - variableControlBytes,
+        crossTrialBleedCount,
         filesServed,
         filesNotFound,
+        filesAborted,
+        filesInFlight,
         fallbackToFullCount: 0,
+        records: scoped.map((r) => ({ ...r })),
       };
     },
   };

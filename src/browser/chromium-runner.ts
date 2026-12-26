@@ -11,16 +11,19 @@ import type {
   DeliveryMode,
   DeliveryServerOptions,
   RunningDeliveryServer,
+  ServerTransferSummary,
 } from "./delivery-server.ts";
 import {
   judgeNegativeTest,
   judgeNormalTrial,
+  judgePerformanceValidity,
   judgePlannedSchedule,
   parseAndValidateProbeOutput,
 } from "./eval-judge.ts";
 import type {
   NegativeTestExpectation,
   NegativeTestJudgment,
+  PerfVerdict,
   ReferenceOracle,
   StructuredFailure,
 } from "./eval-judge.ts";
@@ -35,6 +38,8 @@ interface CdpWebSocketCtor {
   new (url: string): CdpWebSocket;
 }
 
+export type ExecuteVariant = "unmodified" | "patched_hook_disabled" | "patched_hook_enabled";
+
 export interface BrowserNetworkRecord {
   sessionId: string;
   requestId: string;
@@ -42,18 +47,65 @@ export interface BrowserNetworkRecord {
   status: number | null;
   fromDiskCache: boolean;
   encodedDataLength: number;
+  finished: boolean;
   failed: boolean;
+  errorText: string | null;
+  contentEncoding: string | null;
+  completedAtEpochMs: number | null;
+}
+
+export interface TransferWindowSnapshot {
+  serverFinishedRequests: number;
+  serverFinishedBytes: number;
+  cdpCompletedRequests: number;
+  cdpEncodedBytes: number;
+}
+
+export interface TrialTransferWindows {
+  atFirstResponse: TransferWindowSnapshot;
+  atGuestExit: TransferWindowSnapshot & {
+    inFlightAtGuestExitCount: number;
+    inFlightAtGuestExitUrls: string[];
+  };
+  afterNetworkSettle: TransferWindowSnapshot & {
+    serverPlannedBytes: number;
+    serverAbortedBytes: number;
+    variableControlBytes: number;
+    fixedAssetFinishedBytes: number;
+    lateAsyncUrls: string[];
+    asyncPulmuUrls: string[];
+    asyncPulmuBytes: number;
+  };
+}
+
+export interface EffectComparisonEntry {
+  fromCondition: string;
+  toCondition: string;
+  cacheState: "cold" | "warm";
+  effectKind: "delivery" | "replacement" | "combined" | "patch_overhead_control";
+  serverFinishedByteDelta: number;
+  fixedAssetByteDelta: number;
+  variableControlByteDelta: number;
+  asyncPulmuByteDelta: number;
+  guestDurationMsDelta: number | null;
+  wallClockMsDelta: number;
+  urlsOnlyInFrom: string[];
+  urlsOnlyInTo: string[];
+  note: string;
 }
 
 export interface ChromiumTrialResult {
   trialId: string;
   condition: string;
+  executeVariant: ExecuteVariant;
   deliveryMode: DeliveryMode;
   cacheState: "cold" | "warm";
   branch: "a" | "b";
   trialIndex: number;
   ok: boolean;
   judgmentReasons: string[];
+  perfVerdict: PerfVerdict;
+  perfInvalidReasons: string[];
   failure: StructuredFailure | null;
   workerErrors: string[];
   exitCode: number;
@@ -69,33 +121,34 @@ export interface ChromiumTrialResult {
   guestDurationMs: number | null;
   totalPageMs: number | null;
   totalWallClockMs: number;
+  networkSettleWaitMs: number;
+  networkSettledMs: number;
   eagerDllCount: number;
-  serverTransfer: {
-    requests: number;
-    okCount: number;
-    notFoundCount: number;
-    bytesSent: number;
-    filesServed: string[];
-    filesNotFound: string[];
-    fallbackToFullCount: number;
-  };
+  serverTransfer: ServerTransferSummary;
+  transferWindows: TrialTransferWindows;
   browserTransfer: {
     requests: number;
     encodedBytesWithHeaders: number;
     cachedRequests: number;
     failedRequests: number;
     reconciledWithServer: boolean;
+    unexplainedDeltaUrls: string[];
     records: BrowserNetworkRecord[];
   };
   stdoutSnippet: string;
 }
 
 export interface ConditionSummaryStats {
+  executeVariant: ExecuteVariant;
   count: number;
   passCount: number;
   failCount: number;
+  validPerfCount: number;
+  invalidPerfCount: number;
   medianServerBodyBytes: number;
   iqrServerBodyBytes: number;
+  medianFixedAssetFinishedBytes: number;
+  medianAsyncPulmuBytes: number;
   medianBrowserEncodedBytes: number;
   medianCachedRequests: number;
   medianDeliveryPrepMs: number | null;
@@ -106,19 +159,21 @@ export interface ConditionSummaryStats {
   iqrGuestDurationMs: number | null;
   medianTotalWallClockMs: number;
   iqrTotalWallClockMs: number;
+  medianNetworkSettledMs: number;
   medianFixtureMulDivCalls: number;
   medianInternalMulDivCalls: number;
   checksums: string[];
 }
 
 export interface BrowserEvalReport {
-  schemaVersion: 2;
+  schemaVersion: 3;
   kind: "chromium_execute_smoke_ab" | "chromium_execute_integrated_abcd";
   integratedPassEligible: boolean;
   timestamp: string;
   chromeBin: string;
   chromeVersion: string;
   executeOutDir: string;
+  unmodifiedExecuteOutDir: string | null;
   specializedDistDir: string;
   referenceOracles: Record<string, ReferenceOracle>;
   oracleErrors: string[];
@@ -126,6 +181,7 @@ export interface BrowserEvalReport {
   provenance: AssetProvenanceRecord[];
   trials: ChromiumTrialResult[];
   summary: Record<string, ConditionSummaryStats>;
+  effectDecomposition: EffectComparisonEntry[];
   negativeTests: NegativeTestJudgment[];
   scheduleReasons: string[];
   allPassed: boolean;
@@ -386,19 +442,22 @@ export async function runSingleChromiumTrial(params: {
   chromeBin: string;
   baseUrl: string;
   condition: string;
+  executeVariant?: ExecuteVariant;
   deliveryMode: DeliveryMode;
   cacheState: "cold" | "warm";
   branch: "a" | "b";
   trialIndex: number;
   profileDir: string;
   oracle?: ReferenceOracle;
+  warmupOk?: boolean;
   expectedMuldivWasmCalls?: number;
   expectHookBound?: boolean;
   timeoutMs?: number;
-  summarizeServer: () => ChromiumTrialResult["serverTransfer"];
+  summarizeServer: (trialId?: string) => ServerTransferSummary;
   resetServerLog: () => void;
 }): Promise<{ trial: ChromiumTrialResult; fullStdout: string }> {
   const timeoutMs = params.timeoutMs ?? 90_000;
+  const executeVariant: ExecuteVariant = params.executeVariant ?? "patched_hook_disabled";
   params.resetServerLog();
 
   // Remove stale DevToolsActivePort / Singleton files left behind in reused warm profiles after SIGKILL
@@ -499,12 +558,18 @@ export async function runSingleChromiumTrial(params: {
             status: null,
             fromDiskCache: false,
             encodedDataLength: 0,
+            finished: false,
             failed: false,
+            errorText: null,
+            contentEncoding: null,
+            completedAtEpochMs: null,
           });
         }
       } else if (method === "Network.responseReceived") {
         const reqId = String(evParams.requestId ?? "");
-        const resp = evParams.response as { url?: string; fromDiskCache?: boolean; status?: number } | undefined;
+        const resp = evParams.response as
+          | { url?: string; fromDiskCache?: boolean; status?: number; headers?: Record<string, string> }
+          | undefined;
         const key = `${sid}:${reqId}`;
         const rec = networkRecords.get(key) ?? {
           sessionId: sid,
@@ -513,10 +578,22 @@ export async function runSingleChromiumTrial(params: {
           status: null,
           fromDiskCache: false,
           encodedDataLength: 0,
+          finished: false,
           failed: false,
+          errorText: null,
+          contentEncoding: null,
+          completedAtEpochMs: null,
         };
         rec.status = typeof resp?.status === "number" ? resp.status : rec.status;
         rec.fromDiskCache = Boolean(resp?.fromDiskCache);
+        if (resp?.headers) {
+          for (const [hk, hv] of Object.entries(resp.headers)) {
+            if (hk.toLowerCase() === "content-encoding") {
+              rec.contentEncoding = hv;
+              break;
+            }
+          }
+        }
         if (rec.status !== null && rec.status >= 400) {
           rec.failed = true;
         }
@@ -526,14 +603,22 @@ export async function runSingleChromiumTrial(params: {
         const len = evParams.encodedDataLength;
         const key = `${sid}:${reqId}`;
         const rec = networkRecords.get(key);
-        if (rec && typeof len === "number" && len > 0) {
-          rec.encodedDataLength += len;
+        if (rec) {
+          rec.finished = true;
+          rec.completedAtEpochMs = Date.now();
+          if (typeof len === "number" && len > 0) {
+            rec.encodedDataLength += len;
+          }
         }
       } else if (method === "Network.loadingFailed") {
         const reqId = String(evParams.requestId ?? "");
         const key = `${sid}:${reqId}`;
         const rec = networkRecords.get(key);
-        if (rec) rec.failed = true;
+        if (rec) {
+          rec.failed = true;
+          rec.errorText = typeof evParams.errorText === "string" ? evParams.errorText : "loadingFailed";
+          rec.completedAtEpochMs = Date.now();
+        }
       }
     });
 
@@ -557,7 +642,9 @@ export async function runSingleChromiumTrial(params: {
       stdout: string;
       deliveryPrepMs: number | null;
       firstResponseMs: number | null;
+      firstResponseEpochMs?: number | null;
       guestDurationMs: number | null;
+      guestExitEpochMs?: number | null;
       totalPageMs: number | null;
       eagerDllCount: number;
       muldivWasmCalls: number;
@@ -580,8 +667,42 @@ export async function runSingleChromiumTrial(params: {
       100,
     );
 
+    // Capture guest completion wall-clock BEFORE network settle wait so settle wait is never mixed into speedup metrics
     const totalWallClockMs = performance.now() - wallStart;
-    const serverTransfer = params.summarizeServer();
+    const guestExitEpochMs = pageResult.guestExitEpochMs ?? Date.now();
+    const firstResponseEpochMs = pageResult.firstResponseEpochMs ?? null;
+
+    const serverAtGuestExit = params.summarizeServer(params.trialId);
+    const inFlightAtGuestExitUrls = Array.from(
+      new Set([
+        ...serverAtGuestExit.filesInFlight,
+        ...Array.from(networkRecords.values())
+          .filter((r) => r.url.startsWith(params.baseUrl) && !r.finished && !r.failed && !r.fromDiskCache)
+          .map((r) => new URL(r.url).pathname),
+      ]),
+    );
+
+    // Bounded network settle window (separated from guestDurationMs and totalWallClockMs)
+    const settleStart = performance.now();
+    const settleDeadline = settleStart + 400;
+    let quietTicks = 0;
+    while (performance.now() < settleDeadline) {
+      const snap = params.summarizeServer(params.trialId);
+      const cdpInFlight = Array.from(networkRecords.values()).some(
+        (r) => r.url.startsWith(params.baseUrl) && !r.finished && !r.failed && !r.fromDiskCache,
+      );
+      if (snap.inFlightCount === 0 && !cdpInFlight) {
+        quietTicks++;
+        if (quietTicks >= 2) break;
+      } else {
+        quietTicks = 0;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    const networkSettleWaitMs = performance.now() - settleStart;
+    const networkSettledMs = performance.now() - wallStart;
+
+    const serverTransfer = params.summarizeServer(params.trialId);
     const recordsList = Array.from(networkRecords.values()).filter((r) =>
       r.url.startsWith(params.baseUrl),
     );
@@ -593,10 +714,72 @@ export async function runSingleChromiumTrial(params: {
     const internalMulDivCalls = pageResult.internalMulDivCalls ?? 0;
     const hookBound = Boolean(pageResult.hookBound);
 
+    const windowAt = (cutoffEpochMs: number | null): TransferWindowSnapshot => {
+      if (cutoffEpochMs === null) {
+        return { serverFinishedRequests: 0, serverFinishedBytes: 0, cdpCompletedRequests: 0, cdpEncodedBytes: 0 };
+      }
+      const srv = serverTransfer.records.filter(
+        (r) => r.status === 200 && r.completed && r.finishedAtEpochMs !== null && r.finishedAtEpochMs <= cutoffEpochMs,
+      );
+      const cdpDone = recordsList.filter(
+        (r) => r.completedAtEpochMs !== null && r.completedAtEpochMs <= cutoffEpochMs,
+      );
+      return {
+        serverFinishedRequests: srv.length,
+        serverFinishedBytes: srv.reduce((a, r) => a + r.finishedBodyBytes, 0),
+        cdpCompletedRequests: cdpDone.length,
+        cdpEncodedBytes: cdpDone.reduce((a, r) => a + r.encodedDataLength, 0),
+      };
+    };
+
+    const lateAsyncUrls = serverTransfer.records
+      .filter((r) => r.status === 200 && (r.acceptedAtEpochMs > guestExitEpochMs || (r.finishedAtEpochMs !== null && r.finishedAtEpochMs > guestExitEpochMs)))
+      .map((r) => r.url);
+    const asyncPulmuRecords = serverTransfer.records.filter(
+      (r) => r.status === 200 && r.completed && /^\/assets\/pulmu-.*\.bin$/i.test(r.url),
+    );
+    const transferWindows: TrialTransferWindows = {
+      atFirstResponse: windowAt(firstResponseEpochMs),
+      atGuestExit: {
+        ...windowAt(guestExitEpochMs),
+        inFlightAtGuestExitCount: inFlightAtGuestExitUrls.length,
+        inFlightAtGuestExitUrls,
+      },
+      afterNetworkSettle: {
+        serverFinishedRequests: serverTransfer.records.filter((r) => r.status === 200 && r.completed).length,
+        serverFinishedBytes: serverTransfer.finishedBodyBytes,
+        cdpCompletedRequests: recordsList.filter((r) => r.finished || r.fromDiskCache).length,
+        cdpEncodedBytes: encodedBytesWithHeaders,
+        serverPlannedBytes: serverTransfer.plannedBodyBytes,
+        serverAbortedBytes: serverTransfer.abortedBodyBytes,
+        variableControlBytes: serverTransfer.variableControlBytes,
+        fixedAssetFinishedBytes: serverTransfer.fixedAssetFinishedBytes,
+        lateAsyncUrls,
+        asyncPulmuUrls: asyncPulmuRecords.map((r) => r.url),
+        asyncPulmuBytes: asyncPulmuRecords.reduce((a, r) => a + r.finishedBodyBytes, 0),
+      },
+    };
+
+    const cdpPathSet = new Set(
+      recordsList.map((r) => {
+        try {
+          return new URL(r.url).pathname;
+        } catch {
+          return r.url;
+        }
+      }),
+    );
+    const unexplainedDeltaUrls =
+      params.cacheState === "cold"
+        ? serverTransfer.records
+            .filter((r) => r.status === 200 && r.completed && r.url !== "/favicon.ico" && !cdpPathSet.has(r.url))
+            .map((r) => r.url)
+        : [];
+
     const reconciledWithServer =
       params.cacheState === "warm"
         ? cachedRequests > 0 || recordsList.length >= serverTransfer.requests
-        : recordsList.length >= serverTransfer.okCount && encodedBytesWithHeaders > 0;
+        : recordsList.length >= serverTransfer.okCount && encodedBytesWithHeaders > 0 && unexplainedDeltaUrls.length === 0;
 
     const judgment = judgeNormalTrial(
       {
@@ -621,15 +804,29 @@ export async function runSingleChromiumTrial(params: {
       params.oracle,
     );
 
+    const perfCheck = judgePerformanceValidity({
+      trialOk: judgment.ok,
+      warmupOk: params.warmupOk ?? true,
+      firstResponseMs: pageResult.firstResponseMs,
+      guestDurationMs: pageResult.guestDurationMs,
+      abortedRequiredCount: serverTransfer.abortedCount,
+      crossTrialBleedCount: serverTransfer.crossTrialBleedCount,
+      reconciledWithServer,
+      unexplainedDeltaUrls,
+    });
+
     const trial: ChromiumTrialResult = {
       trialId: params.trialId,
       condition: params.condition,
+      executeVariant,
       deliveryMode: params.deliveryMode,
       cacheState: params.cacheState,
       branch: params.branch,
       trialIndex: params.trialIndex,
       ok: judgment.ok,
       judgmentReasons: judgment.reasons,
+      perfVerdict: perfCheck.perfVerdict,
+      perfInvalidReasons: perfCheck.reasons,
       failure: pageResult.failure,
       workerErrors: allWorkerErrors,
       exitCode: pageResult.exitCode,
@@ -645,14 +842,18 @@ export async function runSingleChromiumTrial(params: {
       guestDurationMs: pageResult.guestDurationMs,
       totalPageMs: pageResult.totalPageMs,
       totalWallClockMs,
+      networkSettleWaitMs,
+      networkSettledMs,
       eagerDllCount: pageResult.eagerDllCount ?? 0,
       serverTransfer,
+      transferWindows,
       browserTransfer: {
         requests: recordsList.length,
         encodedBytesWithHeaders,
         cachedRequests,
         failedRequests,
         reconciledWithServer,
+        unexplainedDeltaUrls,
         records: recordsList,
       },
       stdoutSnippet: (pageResult.stdout ?? "").slice(0, 500),
@@ -672,15 +873,25 @@ export async function runSingleChromiumTrial(params: {
     const recordsList = Array.from(networkRecords.values()).filter((r) =>
       r.url.startsWith(params.baseUrl),
     );
+    const serverTransfer = params.summarizeServer(params.trialId);
+    const emptyWin: TransferWindowSnapshot = {
+      serverFinishedRequests: 0,
+      serverFinishedBytes: 0,
+      cdpCompletedRequests: 0,
+      cdpEncodedBytes: 0,
+    };
     const trial: ChromiumTrialResult = {
       trialId: params.trialId,
       condition: params.condition,
+      executeVariant,
       deliveryMode: params.deliveryMode,
       cacheState: params.cacheState,
       branch: params.branch,
       trialIndex: params.trialIndex,
       ok: false,
       judgmentReasons: [`${failure.phase}:${failure.errorCode}`],
+      perfVerdict: "INVALID",
+      perfInvalidReasons: [`${failure.phase}:${failure.errorCode}`],
       failure,
       workerErrors: cdpWorkerErrors,
       exitCode: -1,
@@ -696,14 +907,31 @@ export async function runSingleChromiumTrial(params: {
       guestDurationMs: null,
       totalPageMs: null,
       totalWallClockMs,
+      networkSettleWaitMs: 0,
+      networkSettledMs: totalWallClockMs,
       eagerDllCount: 0,
-      serverTransfer: params.summarizeServer(),
+      serverTransfer,
+      transferWindows: {
+        atFirstResponse: emptyWin,
+        atGuestExit: { ...emptyWin, inFlightAtGuestExitCount: 0, inFlightAtGuestExitUrls: [] },
+        afterNetworkSettle: {
+          ...emptyWin,
+          serverPlannedBytes: serverTransfer.plannedBodyBytes,
+          serverAbortedBytes: serverTransfer.abortedBodyBytes,
+          variableControlBytes: serverTransfer.variableControlBytes,
+          fixedAssetFinishedBytes: serverTransfer.fixedAssetFinishedBytes,
+          lateAsyncUrls: [],
+          asyncPulmuUrls: [],
+          asyncPulmuBytes: 0,
+        },
+      },
       browserTransfer: {
         requests: recordsList.length,
         encodedBytesWithHeaders: recordsList.reduce((acc, r) => acc + r.encodedDataLength, 0),
         cachedRequests: recordsList.filter((r) => r.fromDiskCache).length,
         failedRequests: recordsList.filter((r) => r.failed).length,
         reconciledWithServer: false,
+        unexplainedDeltaUrls: [],
         records: recordsList,
       },
       stdoutSnippet: "",
@@ -754,6 +982,8 @@ const REQUIRED_WIN32_NEGATIVE_TESTS = [
 interface ConditionSpec {
   name: string;
   mode: DeliveryMode;
+  executeVariant: ExecuteVariant;
+  executeOutDir: string;
   enableWin32MbtMulDiv: boolean;
   expectedMuldivWasmCalls: number;
   expectHookBound: boolean;
@@ -761,6 +991,7 @@ interface ConditionSpec {
 
 export async function runBrowserEvalSuite(options: {
   executeOutDir: string;
+  unmodifiedExecuteOutDir?: string;
   probeExePath: string;
   probeHelperDllPath: string;
   probeBranchBDllPath?: string;
@@ -784,53 +1015,60 @@ export async function runBrowserEvalSuite(options: {
   const trialsCold = options.trialsCold ?? (isIntegratedAbcd ? 5 : 3);
   const trialsWarm = options.trialsWarm ?? (isIntegratedAbcd ? 5 : 3);
 
-  const conditions: ConditionSpec[] = isIntegratedAbcd
-    ? [
-        {
-          name: "A_upstream_execute_standard",
-          mode: "full",
-          enableWin32MbtMulDiv: false,
-          expectedMuldivWasmCalls: 0,
-          expectHookBound: false,
-        },
-        {
-          name: "B_winecute_delivery",
-          mode: "specialized",
-          enableWin32MbtMulDiv: false,
-          expectedMuldivWasmCalls: 0,
-          expectHookBound: false,
-        },
-        {
-          name: "C_upstream_execute_plus_win32_mbt",
-          mode: "full",
-          enableWin32MbtMulDiv: true,
-          expectedMuldivWasmCalls: iterations,
-          expectHookBound: true,
-        },
-        {
-          name: "D_winecute_delivery_plus_win32_mbt",
-          mode: "specialized",
-          enableWin32MbtMulDiv: true,
-          expectedMuldivWasmCalls: iterations,
-          expectHookBound: true,
-        },
-      ]
-    : [
-        {
-          name: "A_upstream_execute_standard",
-          mode: "full",
-          enableWin32MbtMulDiv: false,
-          expectedMuldivWasmCalls: 0,
-          expectHookBound: false,
-        },
-        {
-          name: "B_winecute_delivery",
-          mode: "specialized",
-          enableWin32MbtMulDiv: false,
-          expectedMuldivWasmCalls: 0,
-          expectHookBound: false,
-        },
-      ];
+  const conditions: ConditionSpec[] = [];
+  if (options.unmodifiedExecuteOutDir && existsSync(options.unmodifiedExecuteOutDir)) {
+    conditions.push({
+      name: "A0_unmodified_execute_control",
+      mode: "full",
+      executeVariant: "unmodified",
+      executeOutDir: options.unmodifiedExecuteOutDir,
+      enableWin32MbtMulDiv: false,
+      expectedMuldivWasmCalls: 0,
+      expectHookBound: false,
+    });
+  }
+  conditions.push(
+    {
+      name: "A_upstream_execute_standard",
+      mode: "full",
+      executeVariant: "patched_hook_disabled",
+      executeOutDir: options.executeOutDir,
+      enableWin32MbtMulDiv: false,
+      expectedMuldivWasmCalls: 0,
+      expectHookBound: false,
+    },
+    {
+      name: "B_winecute_delivery",
+      mode: "specialized",
+      executeVariant: "patched_hook_disabled",
+      executeOutDir: options.executeOutDir,
+      enableWin32MbtMulDiv: false,
+      expectedMuldivWasmCalls: 0,
+      expectHookBound: false,
+    },
+  );
+  if (isIntegratedAbcd) {
+    conditions.push(
+      {
+        name: "C_upstream_execute_plus_win32_mbt",
+        mode: "full",
+        executeVariant: "patched_hook_enabled",
+        executeOutDir: options.executeOutDir,
+        enableWin32MbtMulDiv: true,
+        expectedMuldivWasmCalls: iterations,
+        expectHookBound: true,
+      },
+      {
+        name: "D_winecute_delivery_plus_win32_mbt",
+        mode: "specialized",
+        executeVariant: "patched_hook_enabled",
+        executeOutDir: options.executeOutDir,
+        enableWin32MbtMulDiv: true,
+        expectedMuldivWasmCalls: iterations,
+        expectHookBound: true,
+      },
+    );
+  }
 
   const requiredNegativeTests = isIntegratedAbcd
     ? [...REQUIRED_DELIVERY_NEGATIVE_TESTS, ...REQUIRED_WIN32_NEGATIVE_TESTS]
@@ -890,13 +1128,16 @@ export async function runBrowserEvalSuite(options: {
       oracleOk: false,
     });
     return {
-      schemaVersion: 2,
+      schemaVersion: 3,
       kind: reportKind,
       integratedPassEligible: false,
       timestamp: new Date().toISOString(),
       chromeBin,
       chromeVersion,
       executeOutDir: path.resolve(options.executeOutDir),
+      unmodifiedExecuteOutDir: options.unmodifiedExecuteOutDir
+        ? path.resolve(options.unmodifiedExecuteOutDir)
+        : null,
       specializedDistDir: path.resolve(options.specializedDistDir),
       referenceOracles,
       oracleErrors,
@@ -904,6 +1145,7 @@ export async function runBrowserEvalSuite(options: {
       provenance,
       trials,
       summary: {},
+      effectDecomposition: [],
       negativeTests,
       scheduleReasons: sched.reasons,
       allPassed: false,
@@ -917,7 +1159,7 @@ export async function runBrowserEvalSuite(options: {
       for (const cond of conditions) {
         const srv = await startDeliveryServer({
           mode: cond.mode,
-          executeOutDir: options.executeOutDir,
+          executeOutDir: cond.executeOutDir,
           probeExePath: options.probeExePath,
           probeHelperDllPath: options.probeHelperDllPath,
           probeBranchBDllPath: options.probeBranchBDllPath,
@@ -949,12 +1191,14 @@ export async function runBrowserEvalSuite(options: {
               chromeBin,
               baseUrl: srv.baseUrl,
               condition: cond.name,
+              executeVariant: cond.executeVariant,
               deliveryMode: cond.mode,
               cacheState: "cold",
               branch: "a",
               trialIndex: round,
               profileDir,
               oracle: oracleA,
+              warmupOk: true,
               expectedMuldivWasmCalls: cond.expectedMuldivWasmCalls,
               expectHookBound: cond.expectHookBound,
               summarizeServer: srv.summarizeTransfer,
@@ -982,7 +1226,7 @@ export async function runBrowserEvalSuite(options: {
       for (const cond of conditions) {
         const srv = await startDeliveryServer({
           mode: cond.mode,
-          executeOutDir: options.executeOutDir,
+          executeOutDir: cond.executeOutDir,
           probeExePath: options.probeExePath,
           probeHelperDllPath: options.probeHelperDllPath,
           probeBranchBDllPath: options.probeBranchBDllPath,
@@ -1003,12 +1247,14 @@ export async function runBrowserEvalSuite(options: {
           chromeBin,
           baseUrl: srv.baseUrl,
           condition: `${cond.name}_warmup`,
+          executeVariant: cond.executeVariant,
           deliveryMode: cond.mode,
           cacheState: "warm",
           branch: "a",
           trialIndex: 0,
           profileDir: prof,
           oracle: oracleA,
+          warmupOk: true,
           expectedMuldivWasmCalls: cond.expectedMuldivWasmCalls,
           expectHookBound: cond.expectHookBound,
           summarizeServer: srv.summarizeTransfer,
@@ -1037,12 +1283,14 @@ export async function runBrowserEvalSuite(options: {
             chromeBin,
             baseUrl: srv.baseUrl,
             condition: cond.name,
+            executeVariant: cond.executeVariant,
             deliveryMode: cond.mode,
             cacheState: "warm",
             branch: "a",
             trialIndex: round,
             profileDir: prof,
             oracle: oracleA,
+            warmupOk: warmupPassed.get(cond.name) ?? false,
             expectedMuldivWasmCalls: cond.expectedMuldivWasmCalls,
             expectHookBound: cond.expectHookBound,
             summarizeServer: srv.summarizeTransfer,
@@ -1487,23 +1735,32 @@ export async function runBrowserEvalSuite(options: {
     }
   }
 
-  // 5. Group summary with Median + IQR + fail counts
+  // 5. Group summary with Median + IQR + fail counts + perf validity
   const summary: BrowserEvalReport["summary"] = {};
   const keys = Array.from(new Set(trials.map((t) => `${t.condition}:${t.cacheState}`)));
   for (const key of keys) {
     const group = trials.filter((t) => `${t.condition}:${t.cacheState}` === key);
     const passed = group.filter((t) => t.ok);
+    const validPerf = group.filter((t) => t.perfVerdict === "VALID");
     const preps = passed.map((t) => t.deliveryPrepMs).filter((v): v is number => typeof v === "number");
     const firstResponses = passed.map((t) => t.firstResponseMs).filter((v): v is number => typeof v === "number");
     const guestDurations = passed.map((t) => t.guestDurationMs).filter((v): v is number => typeof v === "number");
     const wallClocks = group.map((t) => t.totalWallClockMs);
-    const serverBytes = group.map((t) => t.serverTransfer.bytesSent);
+    const settledTimes = group.map((t) => t.networkSettledMs);
+    const serverBytes = group.map((t) => t.serverTransfer.finishedBodyBytes);
+    const fixedAssetBytes = group.map((t) => t.serverTransfer.fixedAssetFinishedBytes);
+    const asyncPulmuBytes = group.map((t) => t.transferWindows.afterNetworkSettle.asyncPulmuBytes);
     summary[key] = {
+      executeVariant: group[0]!.executeVariant,
       count: group.length,
       passCount: passed.length,
       failCount: group.length - passed.length,
+      validPerfCount: validPerf.length,
+      invalidPerfCount: group.length - validPerf.length,
       medianServerBodyBytes: median(serverBytes),
       iqrServerBodyBytes: iqr(serverBytes),
+      medianFixedAssetFinishedBytes: median(fixedAssetBytes),
+      medianAsyncPulmuBytes: median(asyncPulmuBytes),
       medianBrowserEncodedBytes: median(group.map((t) => t.browserTransfer.encodedBytesWithHeaders)),
       medianCachedRequests: median(group.map((t) => t.browserTransfer.cachedRequests)),
       medianDeliveryPrepMs: preps.length > 0 ? median(preps) : null,
@@ -1514,10 +1771,95 @@ export async function runBrowserEvalSuite(options: {
       iqrGuestDurationMs: guestDurations.length > 0 ? iqr(guestDurations) : null,
       medianTotalWallClockMs: median(wallClocks),
       iqrTotalWallClockMs: iqr(wallClocks),
+      medianNetworkSettledMs: median(settledTimes),
       medianFixtureMulDivCalls: median(group.map((t) => t.fixtureMulDivCalls)),
       medianInternalMulDivCalls: median(group.map((t) => t.internalMulDivCalls)),
       checksums: Array.from(new Set(passed.map((t) => t.checksum).filter((v): v is string => Boolean(v)))),
     };
+  }
+
+  // 5b. Effect decomposition (delivery A->B & C->D, replacement A->C & B->D, combined A->D, patch control A0->A)
+  const effectDecomposition: EffectComparisonEntry[] = [];
+  const addEffect = (
+    fromCondition: string,
+    toCondition: string,
+    cacheState: "cold" | "warm",
+    effectKind: EffectComparisonEntry["effectKind"],
+    note: string,
+  ): void => {
+    const fromKey = `${fromCondition}:${cacheState}`;
+    const toKey = `${toCondition}:${cacheState}`;
+    const sFrom = summary[fromKey];
+    const sTo = summary[toKey];
+    if (!sFrom || !sTo) return;
+    const fromTrials = trials.filter((t) => t.condition === fromCondition && t.cacheState === cacheState);
+    const toTrials = trials.filter((t) => t.condition === toCondition && t.cacheState === cacheState);
+    const fromUrls = new Set(fromTrials.flatMap((t) => t.serverTransfer.filesServed));
+    const toUrls = new Set(toTrials.flatMap((t) => t.serverTransfer.filesServed));
+    const fromVar = median(fromTrials.map((t) => t.serverTransfer.variableControlBytes));
+    const toVar = median(toTrials.map((t) => t.serverTransfer.variableControlBytes));
+    effectDecomposition.push({
+      fromCondition,
+      toCondition,
+      cacheState,
+      effectKind,
+      serverFinishedByteDelta: sTo.medianServerBodyBytes - sFrom.medianServerBodyBytes,
+      fixedAssetByteDelta: sTo.medianFixedAssetFinishedBytes - sFrom.medianFixedAssetFinishedBytes,
+      variableControlByteDelta: toVar - fromVar,
+      asyncPulmuByteDelta: sTo.medianAsyncPulmuBytes - sFrom.medianAsyncPulmuBytes,
+      guestDurationMsDelta:
+        sFrom.medianGuestDurationMs !== null && sTo.medianGuestDurationMs !== null
+          ? sTo.medianGuestDurationMs - sFrom.medianGuestDurationMs
+          : null,
+      wallClockMsDelta: sTo.medianTotalWallClockMs - sFrom.medianTotalWallClockMs,
+      urlsOnlyInFrom: Array.from(fromUrls).filter((u) => !toUrls.has(u)).sort(),
+      urlsOnlyInTo: Array.from(toUrls).filter((u) => !fromUrls.has(u)).sort(),
+      note,
+    });
+  };
+  for (const cs of ["cold", "warm"] as const) {
+    addEffect(
+      "A0_unmodified_execute_control",
+      "A_upstream_execute_standard",
+      cs,
+      "patch_overhead_control",
+      "Unmodified disjukr/execute vs patched-with-hook-disabled baseline",
+    );
+    addEffect(
+      "A_upstream_execute_standard",
+      "B_winecute_delivery",
+      cs,
+      "delivery",
+      "Delivery specialization effect (replacement OFF)",
+    );
+    addEffect(
+      "C_upstream_execute_plus_win32_mbt",
+      "D_winecute_delivery_plus_win32_mbt",
+      cs,
+      "delivery",
+      "Delivery specialization effect (replacement ON)",
+    );
+    addEffect(
+      "A_upstream_execute_standard",
+      "C_upstream_execute_plus_win32_mbt",
+      cs,
+      "replacement",
+      "Win32 MulDiv Wasm replacement effect (standard delivery)",
+    );
+    addEffect(
+      "B_winecute_delivery",
+      "D_winecute_delivery_plus_win32_mbt",
+      cs,
+      "replacement",
+      "Win32 MulDiv Wasm replacement effect (specialized delivery)",
+    );
+    addEffect(
+      "A_upstream_execute_standard",
+      "D_winecute_delivery_plus_win32_mbt",
+      cs,
+      "combined",
+      "Combined delivery + replacement effect (NOT delivery-only)",
+    );
   }
 
   const sched = judgePlannedSchedule({
@@ -1533,13 +1875,16 @@ export async function runBrowserEvalSuite(options: {
   });
 
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     kind: reportKind,
     integratedPassEligible: sched.integratedPassEligible,
     timestamp: new Date().toISOString(),
     chromeBin,
     chromeVersion,
     executeOutDir: path.resolve(options.executeOutDir),
+    unmodifiedExecuteOutDir: options.unmodifiedExecuteOutDir
+      ? path.resolve(options.unmodifiedExecuteOutDir)
+      : null,
     specializedDistDir: path.resolve(options.specializedDistDir),
     referenceOracles,
     oracleErrors,
@@ -1547,6 +1892,7 @@ export async function runBrowserEvalSuite(options: {
     provenance,
     trials,
     summary,
+    effectDecomposition,
     negativeTests,
     scheduleReasons: sched.reasons,
     allPassed: sched.allPassed,
