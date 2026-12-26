@@ -52,9 +52,13 @@ import {
   normalizeTransferPathname,
   STANDARD_EFFECT_PAIRS,
   STANDARD_SWEEP_CONDITION_PAIRS,
+  summarizeColdStartupBreakdowns,
   summarizeConditionGroups,
 } from "./eval-stats.ts";
 import type {
+  BrowserClockBreakdown,
+  ColdStartupBreakdown,
+  ColdStartupBreakdownSummaryEntry,
   ConditionSummaryStatsV4,
   ExcludedTrialRecord,
   PairedEffectComparisonEntry,
@@ -78,7 +82,8 @@ export type ExecuteVariant =
   | "patched_hook_disabled"
   | "patched_hook_enabled"
   | "patched_hook_direct"
-  | "patched_hook_nontrap";
+  | "patched_hook_nontrap"
+  | "patched_hook_nontrap_opt";
 
 export interface BrowserNetworkRecord {
   sessionId: string;
@@ -175,6 +180,7 @@ export interface ChromiumTrialResult {
   totalWallClockMs: number;
   networkSettleWaitMs: number;
   networkSettledMs: number;
+  coldStartupBreakdown: ColdStartupBreakdown;
   eagerDllCount: number;
   serverTransfer: ServerTransferSummary;
   transferWindows: TrialTransferWindows;
@@ -266,6 +272,7 @@ export interface BrowserEvalReport {
   trials: ChromiumTrialResult[];
   excludedTrials: ExcludedTrialRecord[];
   summary: Record<string, ConditionSummaryStatsV4>;
+  coldStartupBreakdownSummary: ColdStartupBreakdownSummaryEntry[];
   effectDecomposition: PairedEffectComparisonEntry[];
   diagnostics?: BrowserEvalDiagnostics;
   negativeTests: NegativeTestJudgment[];
@@ -495,6 +502,7 @@ export async function runSingleChromiumTrial(params: {
   expectHookBound?: boolean;
   expectNonTrap?: boolean;
   expectInt3PositiveControl?: boolean;
+  enableStartupOpt?: boolean;
   timeoutMs?: number;
   summarizeServer: (trialId?: string) => ServerTransferSummary;
   resetServerLog: () => void;
@@ -531,6 +539,14 @@ export async function runSingleChromiumTrial(params: {
     ],
     { stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" },
   );
+  const chromeSpawnedMs = performance.now() - wallStart;
+  let devToolsReadyMs: number | null = null;
+  let cdpTargetListMs: number | null = null;
+  let cdpConnectedMs: number | null = null;
+  let cdpSetupDoneMs: number | null = null;
+  let navigateSentMs: number | null = null;
+  let workerAttachCount = 0;
+  let workerAttachSetupMaxMs: number | null = null;
 
   let chromeStderr = "";
   chrome.stderr?.on("data", (d: Buffer) => {
@@ -550,15 +566,18 @@ export async function runSingleChromiumTrial(params: {
       }
       return null;
     }, 15_000);
+    devToolsReadyMs = performance.now() - wallStart;
 
     const targetsRes = await fetch(`http://127.0.0.1:${portInfo.port}/json/list`);
     const targets = (await targetsRes.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+    cdpTargetListMs = performance.now() - wallStart;
     const pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
     if (!pageTarget?.webSocketDebuggerUrl) {
       throw new Error(`No inspectable Chromium page target found (stderr: ${chromeStderr.slice(0, 500)})`);
     }
 
     cdp = await connectCdp(pageTarget.webSocketDebuggerUrl);
+    cdpConnectedMs = performance.now() - wallStart;
 
     const attachedSessions = new Set<string>();
     cdp.onEvent((method, evParams, sessionId) => {
@@ -567,22 +586,49 @@ export async function runSingleChromiumTrial(params: {
         const childSid = evParams.sessionId as string | undefined;
         if (childSid && !attachedSessions.has(childSid)) {
           attachedSessions.add(childSid);
+          workerAttachCount++;
+          const attachStart = performance.now();
           void (async () => {
             try {
-              await cdp?.send("Network.enable", {}, childSid);
-              await cdp?.send("Runtime.enable", {}, childSid);
-              if (params.cacheState === "cold") {
-                await cdp?.send("Network.setCacheDisabled", { cacheDisabled: true }, childSid);
+              if (params.enableStartupOpt) {
+                // Candidate startupOpt pipelines independent CDP setup commands on child worker attach
+                // using Promise.allSettled so Network.setCacheDisabled always settles before resuming.
+                const setupCalls: Array<Promise<unknown>> = [
+                  cdp?.send("Network.enable", {}, childSid) ?? Promise.resolve(),
+                  cdp?.send("Runtime.enable", {}, childSid) ?? Promise.resolve(),
+                  cdp?.send(
+                    "Target.setAutoAttach",
+                    { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
+                    childSid,
+                  ) ?? Promise.resolve(),
+                ];
+                if (params.cacheState === "cold") {
+                  setupCalls.push(
+                    cdp?.send("Network.setCacheDisabled", { cacheDisabled: true }, childSid) ??
+                      Promise.resolve(),
+                  );
+                }
+                await Promise.allSettled(setupCalls);
+              } else {
+                await cdp?.send("Network.enable", {}, childSid);
+                await cdp?.send("Runtime.enable", {}, childSid);
+                if (params.cacheState === "cold") {
+                  await cdp?.send("Network.setCacheDisabled", { cacheDisabled: true }, childSid);
+                }
+                await cdp?.send(
+                  "Target.setAutoAttach",
+                  { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
+                  childSid,
+                );
               }
-              await cdp?.send(
-                "Target.setAutoAttach",
-                { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
-                childSid,
-              );
             } catch {
               // worker may exit quickly
             } finally {
               await cdp?.send("Runtime.runIfWaitingForDebugger", {}, childSid).catch(() => {});
+              const dur = performance.now() - attachStart;
+              if (workerAttachSetupMaxMs === null || dur > workerAttachSetupMaxMs) {
+                workerAttachSetupMaxMs = dur;
+              }
             }
           })();
         }
@@ -674,8 +720,10 @@ export async function runSingleChromiumTrial(params: {
       waitForDebuggerOnStart: true,
       flatten: true,
     });
+    cdpSetupDoneMs = performance.now() - wallStart;
 
     await cdp.send("Page.navigate", { url: `${params.baseUrl}/` });
+    navigateSentMs = performance.now() - wallStart;
 
     const pageResult = await waitFor<{
       ok: boolean;
@@ -689,6 +737,9 @@ export async function runSingleChromiumTrial(params: {
       guestDurationMs: number | null;
       guestExitEpochMs?: number | null;
       totalPageMs: number | null;
+      browserBreakdown?: Omit<BrowserClockBreakdown, "overlaps"> & {
+        overlaps: Omit<BrowserClockBreakdown["overlaps"], "cdpWorkerAttachPipelined">;
+      };
       eagerDllCount: number;
       muldivWasmCalls: number | null;
       fixtureMulDivCalls?: number | null;
@@ -944,6 +995,33 @@ export async function runSingleChromiumTrial(params: {
       unexplainedDeltaUrls,
     });
 
+    const coldStartupBreakdown: ColdStartupBreakdown = {
+      clockSeparationRule: "node_and_browser_clocks_are_never_subtracted_across_domains",
+      nodeClock: {
+        clockDomain: "node_perf_hooks_now",
+        chromeSpawnedMs,
+        devToolsReadyMs,
+        cdpTargetListMs,
+        cdpConnectedMs,
+        cdpSetupDoneMs,
+        navigateSentMs,
+        workerAttachCount,
+        workerAttachSetupMaxMs,
+        resultObservedMs: totalWallClockMs,
+        networkSettleWaitMs,
+        networkSettledMs,
+      },
+      browserClock: pageResult.browserBreakdown
+        ? {
+            ...pageResult.browserBreakdown,
+            overlaps: {
+              ...pageResult.browserBreakdown.overlaps,
+              cdpWorkerAttachPipelined: Boolean(params.enableStartupOpt),
+            },
+          }
+        : null,
+    };
+
     const trial: ChromiumTrialResult = {
       trialId: params.trialId,
       condition: params.condition,
@@ -991,6 +1069,7 @@ export async function runSingleChromiumTrial(params: {
       totalWallClockMs,
       networkSettleWaitMs,
       networkSettledMs,
+      coldStartupBreakdown,
       eagerDllCount: pageResult.eagerDllCount ?? 0,
       serverTransfer,
       transferWindows,
@@ -1079,6 +1158,24 @@ export async function runSingleChromiumTrial(params: {
       totalWallClockMs,
       networkSettleWaitMs: 0,
       networkSettledMs: totalWallClockMs,
+      coldStartupBreakdown: {
+        clockSeparationRule: "node_and_browser_clocks_are_never_subtracted_across_domains",
+        nodeClock: {
+          clockDomain: "node_perf_hooks_now",
+          chromeSpawnedMs,
+          devToolsReadyMs,
+          cdpTargetListMs,
+          cdpConnectedMs,
+          cdpSetupDoneMs,
+          navigateSentMs,
+          workerAttachCount,
+          workerAttachSetupMaxMs,
+          resultObservedMs: totalWallClockMs,
+          networkSettleWaitMs: 0,
+          networkSettledMs: totalWallClockMs,
+        },
+        browserClock: null,
+      },
       eagerDllCount: 0,
       serverTransfer,
       transferWindows: {
@@ -1162,6 +1259,8 @@ const REQUIRED_WIN32_NEGATIVE_TESTS = [
   "win32_postcommit_fault_no_fallback",
   "win32_nontrap_precommit_fault_zero_delegations",
   "win32_nontrap_postcommit_fault_no_fallback",
+  "win32_nontrap_opt_single_call_perturb_exact_checksum",
+  "win32_nontrap_opt_wasm_sha256_mismatch_rejects_before_launch",
 ];
 
 interface ConditionSpec {
@@ -1172,6 +1271,7 @@ interface ConditionSpec {
   enableWin32MbtMulDiv: boolean;
   enableWin32MbtMulDivDirect?: boolean;
   enableWin32MbtMulDivNonTrap?: boolean;
+  enableStartupOpt?: boolean;
   expectedMuldivWasmCalls: number;
   expectHookBound: boolean;
   expectNonTrap?: boolean;
@@ -1339,6 +1439,30 @@ export async function runBrowserEvalSuite(options: {
         expectHookBound: true,
         expectNonTrap: true,
       },
+      {
+        name: "I_upstream_execute_plus_win32_mbt_nontrap_opt",
+        mode: "full",
+        executeVariant: "patched_hook_nontrap_opt",
+        executeOutDir: options.executeOutDir,
+        enableWin32MbtMulDiv: true,
+        enableWin32MbtMulDivNonTrap: true,
+        enableStartupOpt: true,
+        expectedMuldivWasmCalls: expectedTotalMulDivCalls,
+        expectHookBound: true,
+        expectNonTrap: true,
+      },
+      {
+        name: "J_winecute_delivery_plus_win32_mbt_nontrap_opt",
+        mode: "specialized",
+        executeVariant: "patched_hook_nontrap_opt",
+        executeOutDir: options.executeOutDir,
+        enableWin32MbtMulDiv: true,
+        enableWin32MbtMulDivNonTrap: true,
+        enableStartupOpt: true,
+        expectedMuldivWasmCalls: expectedTotalMulDivCalls,
+        expectHookBound: true,
+        expectNonTrap: true,
+      },
     );
   }
 
@@ -1424,6 +1548,7 @@ export async function runBrowserEvalSuite(options: {
       trials,
       excludedTrials: [],
       summary: {},
+      coldStartupBreakdownSummary: [],
       effectDecomposition: [],
       negativeTests,
       scheduleReasons: sched.reasons,
@@ -1449,6 +1574,7 @@ export async function runBrowserEvalSuite(options: {
           enableWin32MbtMulDiv: cond.enableWin32MbtMulDiv,
           enableWin32MbtMulDivDirect: Boolean(cond.enableWin32MbtMulDivDirect),
           enableWin32MbtMulDivNonTrap: Boolean(cond.enableWin32MbtMulDivNonTrap),
+          enableStartupOpt: Boolean(cond.enableStartupOpt),
           cacheControl: "no-store",
         });
         coldServers.set(cond.name, srv);
@@ -1485,6 +1611,7 @@ export async function runBrowserEvalSuite(options: {
               expectHookBound: cond.expectHookBound,
               expectNonTrap: cond.expectNonTrap,
               expectInt3PositiveControl: cond.expectInt3PositiveControl,
+              enableStartupOpt: Boolean(cond.enableStartupOpt),
               summarizeServer: srv.summarizeTransfer,
               resetServerLog: srv.resetTransferLog,
             });
@@ -1521,6 +1648,7 @@ export async function runBrowserEvalSuite(options: {
           enableWin32MbtMulDiv: cond.enableWin32MbtMulDiv,
           enableWin32MbtMulDivDirect: Boolean(cond.enableWin32MbtMulDivDirect),
           enableWin32MbtMulDivNonTrap: Boolean(cond.enableWin32MbtMulDivNonTrap),
+          enableStartupOpt: Boolean(cond.enableStartupOpt),
           cacheControl: "public, max-age=3600",
         });
         const prof = mkdtempSync(path.join(os.tmpdir(), `winecute-warm-${cond.name}-`));
@@ -1546,6 +1674,7 @@ export async function runBrowserEvalSuite(options: {
           expectHookBound: cond.expectHookBound,
           expectNonTrap: cond.expectNonTrap,
           expectInt3PositiveControl: cond.expectInt3PositiveControl,
+          enableStartupOpt: Boolean(cond.enableStartupOpt),
           summarizeServer: srv.summarizeTransfer,
           resetServerLog: srv.resetTransferLog,
         });
@@ -1584,6 +1713,7 @@ export async function runBrowserEvalSuite(options: {
             expectHookBound: cond.expectHookBound,
             expectNonTrap: cond.expectNonTrap,
             expectInt3PositiveControl: cond.expectInt3PositiveControl,
+            enableStartupOpt: Boolean(cond.enableStartupOpt),
             summarizeServer: srv.summarizeTransfer,
             resetServerLog: srv.resetTransferLog,
           });
@@ -1661,6 +1791,7 @@ export async function runBrowserEvalSuite(options: {
           expectedMuldivWasmCalls: extra?.expectedMuldivWasmCalls,
           expectHookBound: extra?.expectHookBound,
           expectNonTrap: extra?.expectNonTrap,
+          enableStartupOpt: Boolean(serverOpts.enableStartupOpt),
           summarizeServer: server.summarizeTransfer,
           resetServerLog: server.resetTransferLog,
         });
@@ -2372,11 +2503,80 @@ export async function runBrowserEvalSuite(options: {
           trialId: "neg_win32_nontrap_postcommit_fault_no_fallback",
         });
       }
+      // 18. Candidate startupOpt single-call +1 perturb -> proves startupOpt executes real Wasm with 0 target INT3 & no 0xCC patch
+      await runNegativeCase(
+        {
+          name: "win32_nontrap_opt_single_call_perturb_exact_checksum",
+          expectSuccess: false,
+          expectedExactFixtureMulDivCalls: expectedTotalMulDivCalls,
+          expectedExactCommitted: expectedTotalMulDivCalls,
+          expectedExactDelegated: 0,
+          requireObserverArmed: true,
+          expectedExactTargetInt3Observed: 0,
+          expectedExactKwemuEntryFallbacks: 0,
+          expectedExactInt3Traps: 0,
+          expectedExactNonTrapCalls: expectedTotalMulDivCalls,
+          forbidInt3EntryByte: true,
+          expectedExactChecksum: singlePerturbExpected.checksum,
+          requireHookBound: true,
+          requireNormalTrialReasonPrefix: "CHECKSUM_MISMATCH",
+        },
+        {
+          mode: "specialized",
+          executeOutDir: options.executeOutDir,
+          probeExePath: options.probeExePath,
+          probeHelperDllPath: options.probeHelperDllPath,
+          probeBranchBDllPath: options.probeBranchBDllPath,
+          specializedDistDir: options.specializedDistDir,
+          win32WasmBytesOverride: singlePerturbWasm,
+          testOnlyExpectedWin32WasmSha256: sha256Bytes(singlePerturbWasm),
+          win32CapabilitiesPath: options.win32CapabilitiesPath,
+          enableWin32MbtMulDiv: true,
+          enableWin32MbtMulDivNonTrap: true,
+          enableStartupOpt: true,
+        },
+        "a",
+        {
+          oracleForTrial: oracleA,
+          expectedMuldivWasmCalls: expectedTotalMulDivCalls,
+          expectHookBound: true,
+          expectNonTrap: true,
+        },
+      );
+
+      // 19. Candidate startupOpt corrupted win32_mbt.wasm -> proves parallel fetch still rejects SHA-256 mismatch before launch
+      await runNegativeCase(
+        {
+          name: "win32_nontrap_opt_wasm_sha256_mismatch_rejects_before_launch",
+          expectSuccess: false,
+          expectedPhase: "hash_verify",
+          expectedErrorCode: "HASH_MISMATCH",
+          expectedTargetUrl: "/win32_mbt.wasm",
+          expectedHttpStatus: 200,
+        },
+        {
+          mode: "specialized",
+          executeOutDir: options.executeOutDir,
+          probeExePath: options.probeExePath,
+          probeHelperDllPath: options.probeHelperDllPath,
+          probeBranchBDllPath: options.probeBranchBDllPath,
+          specializedDistDir: options.specializedDistDir,
+          win32WasmPath: options.win32WasmPath,
+          expectedWin32WasmSha256,
+          win32CapabilitiesPath: options.win32CapabilitiesPath,
+          enableWin32MbtMulDiv: true,
+          enableWin32MbtMulDivNonTrap: true,
+          enableStartupOpt: true,
+          corruptAsset: "win32_mbt.wasm",
+        },
+        "a",
+      );
     }
   }
 
   // 5. Group summary strictly over ok && perfVerdict === "VALID" trials (never coercing all-invalid to 0)
   const { summary, excludedTrials } = summarizeConditionGroups(trials);
+  const coldStartupBreakdownSummary = summarizeColdStartupBreakdowns(trials);
 
   // 5b. Paired round-by-round effect decomposition with exclusive transfer buckets & URL-level byte diffs
   const minRequiredPairs = isIntegratedAbcd ? 5 : 1;
@@ -2450,6 +2650,7 @@ export async function runBrowserEvalSuite(options: {
           enableWin32MbtMulDiv: cond.enableWin32MbtMulDiv,
           enableWin32MbtMulDivDirect: Boolean(cond.enableWin32MbtMulDivDirect),
           enableWin32MbtMulDivNonTrap: Boolean(cond.enableWin32MbtMulDivNonTrap),
+          enableStartupOpt: Boolean(cond.enableStartupOpt),
           cacheControl: "public, max-age=3600",
         });
         const prof = mkdtempSync(path.join(os.tmpdir(), `winecute-diag-sweep-${cond.name}-`));
@@ -2476,6 +2677,7 @@ export async function runBrowserEvalSuite(options: {
           expectHookBound: cond.expectHookBound,
           expectNonTrap: cond.expectNonTrap,
           expectInt3PositiveControl: cond.expectInt3PositiveControl,
+          enableStartupOpt: Boolean(cond.enableStartupOpt),
           summarizeServer: srv.summarizeTransfer,
           resetServerLog: srv.resetTransferLog,
         });
@@ -2520,6 +2722,7 @@ export async function runBrowserEvalSuite(options: {
           expectHookBound: cond.expectHookBound,
           expectNonTrap: cond.expectNonTrap,
           expectInt3PositiveControl: cond.expectInt3PositiveControl,
+          enableStartupOpt: Boolean(cond.enableStartupOpt),
           summarizeServer: srv.summarizeTransfer,
           resetServerLog: srv.resetTransferLog,
         });
@@ -2686,6 +2889,7 @@ export async function runBrowserEvalSuite(options: {
     trials,
     excludedTrials,
     summary,
+    coldStartupBreakdownSummary,
     effectDecomposition,
     ...(diagnostics ? { diagnostics } : {}),
     negativeTests,

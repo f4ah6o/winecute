@@ -310,7 +310,7 @@ jobs:
           ./bin/winecute pack --plan /tmp/exec_plan_spec.json --runtime /tmp/execute-out/assets --out /tmp/dist_execute_spec
           ./bin/winecute verify /tmp/dist_execute_spec
 
-      - name: Run Chromium Execute integrated 90-trial A0-H + 17 negative tests + interleaved N-sweep diagnostics
+      - name: Run Chromium Execute integrated A0-J + 19 negative tests + balanced N-sweep diagnostics
         run: |
           set +e
           ./bin/winecute browser-eval \
@@ -327,8 +327,8 @@ jobs:
             --win32-capabilities "$WIN32_CAPABILITIES_PATH" \
             --win32-build-record "$WIN32_BUILD_RECORD_PATH" \
             --wine-bin "$WINE_BIN" \
-            --trials-cold 5 \
-            --trials-warm 5 \
+            --trials-cold 10 \
+            --trials-warm 10 \
             --run-diagnostics \
             --out /tmp/browser_eval_report.json
           STATUS=$?
@@ -364,6 +364,7 @@ jobs:
                 warmups: r.warmups,
                 excludedTrials: r.excludedTrials,
                 summary: r.summary,
+                coldStartupBreakdownSummary: r.coldStartupBreakdownSummary,
                 effectDecomposition: r.effectDecomposition,
                 diagnostics: r.diagnostics,
                 negativeTests: r.negativeTests,
@@ -372,6 +373,8 @@ jobs:
               fs.writeFileSync("/tmp/browser_eval_compact.json", JSON.stringify(compact, null, 2));
               console.log("=== CHROMIUM EXECUTE INTEGRATED SUMMARY ===");
               console.log(JSON.stringify(r.summary, null, 2));
+              console.log("=== COLD STARTUP BREAKDOWN SUMMARY (SEPARATED CLOCK DOMAINS) ===");
+              console.log(JSON.stringify(r.coldStartupBreakdownSummary, null, 2));
               console.log("=== PAIRED EFFECT DECOMPOSITION ===");
               console.log(JSON.stringify(r.effectDecomposition.map(e => ({
                 pair: `${e.fromCondition} -> ${e.toCondition}`,

@@ -177,6 +177,7 @@ export interface TrialStatsInput {
   guestDurationMs: number | null;
   totalWallClockMs: number;
   networkSettledMs: number;
+  coldStartupBreakdown?: ColdStartupBreakdown | null;
   serverTransfer: {
     requests?: number;
     finishedBodyBytes: number;
@@ -259,7 +260,9 @@ export interface EffectPairSpec {
     | "fastpath_vs_wine"
     | "nontrap_vs_wine"
     | "nontrap_vs_int3"
-    | "nontrap_vs_old";
+    | "nontrap_vs_old"
+    | "startup_opt_vs_nontrap"
+    | "nontrap_opt_vs_wine";
   note: string;
 }
 
@@ -442,7 +445,171 @@ export const STANDARD_EFFECT_PAIRS: ReadonlyArray<EffectPairSpec> = [
     effectKind: "combined",
     note: "Combined delivery + kwemu-entry dispatch effect vs A",
   },
+  {
+    fromCondition: "G_upstream_execute_plus_win32_mbt_nontrap",
+    toCondition: "I_upstream_execute_plus_win32_mbt_nontrap_opt",
+    effectKind: "startup_opt_vs_nontrap",
+    note: "Startup pipeline optimization effect (G -> I, full delivery, parallel win32 fetch + overlapped process.wasm compile + pipelined worker CDP attach)",
+  },
+  {
+    fromCondition: "H_winecute_delivery_plus_win32_mbt_nontrap",
+    toCondition: "J_winecute_delivery_plus_win32_mbt_nontrap_opt",
+    effectKind: "startup_opt_vs_nontrap",
+    note: "Startup pipeline optimization effect (H -> J, specialized delivery, parallel win32 fetch + overlapped process.wasm compile + pipelined worker CDP attach)",
+  },
+  {
+    fromCondition: "A_upstream_execute_standard",
+    toCondition: "I_upstream_execute_plus_win32_mbt_nontrap_opt",
+    effectKind: "nontrap_opt_vs_wine",
+    note: "Candidate I (kwemu-entry + startupOpt) vs original Wine baseline A (full delivery)",
+  },
+  {
+    fromCondition: "B_winecute_delivery",
+    toCondition: "J_winecute_delivery_plus_win32_mbt_nontrap_opt",
+    effectKind: "nontrap_opt_vs_wine",
+    note: "Candidate J (kwemu-entry + startupOpt) vs original Wine baseline B (specialized delivery)",
+  },
+  {
+    fromCondition: "I_upstream_execute_plus_win32_mbt_nontrap_opt",
+    toCondition: "J_winecute_delivery_plus_win32_mbt_nontrap_opt",
+    effectKind: "delivery",
+    note: "Delivery specialization effect under kwemu-entry + startupOpt (I -> J)",
+  },
 ];
+
+export interface NodeClockBreakdown {
+  clockDomain: "node_perf_hooks_now";
+  chromeSpawnedMs: number;
+  devToolsReadyMs: number | null;
+  cdpTargetListMs: number | null;
+  cdpConnectedMs: number | null;
+  cdpSetupDoneMs: number | null;
+  navigateSentMs: number | null;
+  workerAttachCount: number;
+  workerAttachSetupMaxMs: number | null;
+  resultObservedMs: number;
+  networkSettleWaitMs: number;
+  networkSettledMs: number;
+}
+
+export interface BrowserClockBreakdown {
+  clockDomain: "browser_main_performance_now";
+  configFetchMs: number | null;
+  manifestFetchAndParseMs: number | null;
+  assetsFetchAndVerifyMs: number | null;
+  processWasmFetchVerifyMs: number | null;
+  processWasmCompileMs: number | null;
+  win32CapFetchAndValidateMs: number | null;
+  win32WasmFetchVerifyCompileMs: number | null;
+  deliveryPrepMs: number | null;
+  firstResponseMs: number | null;
+  startupToFirstResponseMs: number | null;
+  guestDurationMs: number | null;
+  totalPageMs: number | null;
+  overlaps: {
+    win32ParallelWithAssets: boolean;
+    win32CapAndWasmParallel: boolean;
+    processWasmCompileOverlappedWithAssets: boolean;
+    cdpWorkerAttachPipelined: boolean;
+  };
+}
+
+export interface ColdStartupBreakdown {
+  clockSeparationRule: "node_and_browser_clocks_are_never_subtracted_across_domains";
+  nodeClock: NodeClockBreakdown;
+  browserClock: BrowserClockBreakdown | null;
+}
+
+export interface ColdStartupBreakdownSummaryEntry {
+  condition: string;
+  cacheState: "cold" | "warm";
+  eligibleCount: number;
+  nodeClockMedians: {
+    chromeSpawnedMs: number | null;
+    devToolsReadyMs: number | null;
+    cdpConnectedMs: number | null;
+    cdpSetupDoneMs: number | null;
+    navigateSentMs: number | null;
+    workerAttachCount: number | null;
+    workerAttachSetupMaxMs: number | null;
+    resultObservedMs: number | null;
+    networkSettleWaitMs: number | null;
+  };
+  browserClockMedians: {
+    configFetchMs: number | null;
+    manifestFetchAndParseMs: number | null;
+    assetsFetchAndVerifyMs: number | null;
+    processWasmFetchVerifyMs: number | null;
+    processWasmCompileMs: number | null;
+    win32CapFetchAndValidateMs: number | null;
+    win32WasmFetchVerifyCompileMs: number | null;
+    deliveryPrepMs: number | null;
+    firstResponseMs: number | null;
+    startupToFirstResponseMs: number | null;
+    guestDurationMs: number | null;
+    totalPageMs: number | null;
+  };
+  overlaps: BrowserClockBreakdown["overlaps"] | null;
+}
+
+export function summarizeColdStartupBreakdowns(
+  trials: ReadonlyArray<{
+    condition: string;
+    cacheState: "cold" | "warm";
+    ok: boolean;
+    perfVerdict: "VALID" | "INVALID";
+    coldStartupBreakdown?: ColdStartupBreakdown | null;
+  }>,
+): ColdStartupBreakdownSummaryEntry[] {
+  const keys = Array.from(new Set(trials.map((t) => `${t.condition}:${t.cacheState}`)));
+  const out: ColdStartupBreakdownSummaryEntry[] = [];
+  for (const key of keys) {
+    const idx = key.lastIndexOf(":");
+    const condition = key.slice(0, idx);
+    const cacheState = key.slice(idx + 1) as "cold" | "warm";
+    const eligible = trials.filter(
+      (t) =>
+        `${t.condition}:${t.cacheState}` === key &&
+        t.ok &&
+        t.perfVerdict === "VALID" &&
+        Boolean(t.coldStartupBreakdown),
+    );
+    const bds = eligible.map((t) => t.coldStartupBreakdown!);
+    const firstBrowser = bds.find((b) => b.browserClock !== null)?.browserClock ?? null;
+    out.push({
+      condition,
+      cacheState,
+      eligibleCount: eligible.length,
+      nodeClockMedians: {
+        chromeSpawnedMs: medianNullable(bds.map((b) => b.nodeClock.chromeSpawnedMs)),
+        devToolsReadyMs: medianNullable(bds.map((b) => b.nodeClock.devToolsReadyMs)),
+        cdpConnectedMs: medianNullable(bds.map((b) => b.nodeClock.cdpConnectedMs)),
+        cdpSetupDoneMs: medianNullable(bds.map((b) => b.nodeClock.cdpSetupDoneMs)),
+        navigateSentMs: medianNullable(bds.map((b) => b.nodeClock.navigateSentMs)),
+        workerAttachCount: medianNullable(bds.map((b) => b.nodeClock.workerAttachCount)),
+        workerAttachSetupMaxMs: medianNullable(bds.map((b) => b.nodeClock.workerAttachSetupMaxMs)),
+        resultObservedMs: medianNullable(bds.map((b) => b.nodeClock.resultObservedMs)),
+        networkSettleWaitMs: medianNullable(bds.map((b) => b.nodeClock.networkSettleWaitMs)),
+      },
+      browserClockMedians: {
+        configFetchMs: medianNullable(bds.map((b) => b.browserClock?.configFetchMs)),
+        manifestFetchAndParseMs: medianNullable(bds.map((b) => b.browserClock?.manifestFetchAndParseMs)),
+        assetsFetchAndVerifyMs: medianNullable(bds.map((b) => b.browserClock?.assetsFetchAndVerifyMs)),
+        processWasmFetchVerifyMs: medianNullable(bds.map((b) => b.browserClock?.processWasmFetchVerifyMs)),
+        processWasmCompileMs: medianNullable(bds.map((b) => b.browserClock?.processWasmCompileMs)),
+        win32CapFetchAndValidateMs: medianNullable(bds.map((b) => b.browserClock?.win32CapFetchAndValidateMs)),
+        win32WasmFetchVerifyCompileMs: medianNullable(bds.map((b) => b.browserClock?.win32WasmFetchVerifyCompileMs)),
+        deliveryPrepMs: medianNullable(bds.map((b) => b.browserClock?.deliveryPrepMs)),
+        firstResponseMs: medianNullable(bds.map((b) => b.browserClock?.firstResponseMs)),
+        startupToFirstResponseMs: medianNullable(bds.map((b) => b.browserClock?.startupToFirstResponseMs)),
+        guestDurationMs: medianNullable(bds.map((b) => b.browserClock?.guestDurationMs)),
+        totalPageMs: medianNullable(bds.map((b) => b.browserClock?.totalPageMs)),
+      },
+      overlaps: firstBrowser ? { ...firstBrowser.overlaps } : null,
+    });
+  }
+  return out;
+}
 
 export function isTrialComparisonEligible(trial: TrialStatsInput): boolean {
   return trial.ok === true && trial.perfVerdict === "VALID";
@@ -980,6 +1147,7 @@ export interface ReaggregatedEvalReport {
   allTransferInvariantsOk: boolean;
   transferInvariantFailures: Array<{ trialId: string; breakdown: ExclusiveTransferBreakdown }>;
   summary: Record<string, ConditionSummaryStatsV4>;
+  coldStartupBreakdownSummary: ColdStartupBreakdownSummaryEntry[];
   excludedTrials: ExcludedTrialRecord[];
   pairedEffectDecomposition: PairedEffectComparisonEntry[];
   diagnosticsSweepReaggregation: ReaggregatedSweepDiagnostics | null;
@@ -1505,6 +1673,7 @@ export function reaggregateEvalReport(
   }
 
   const { summary, excludedTrials } = summarizeConditionGroups(obj.trials);
+  const coldStartupBreakdownSummary = summarizeColdStartupBreakdowns(obj.trials);
   const minPairs = options?.minRequiredPairs ?? 5;
   const pairedEffectDecomposition = computePairedEffectDecomposition(
     obj.trials,
@@ -1591,6 +1760,7 @@ export function reaggregateEvalReport(
     allTransferInvariantsOk: transferInvariantFailures.length === 0,
     transferInvariantFailures,
     summary,
+    coldStartupBreakdownSummary,
     excludedTrials,
     pairedEffectDecomposition,
     diagnosticsSweepReaggregation,
