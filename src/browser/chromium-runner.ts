@@ -2581,6 +2581,9 @@ export async function runBrowserEvalSuite(options: {
         ...pt,
         expectedTrialsPerPoint: sweepTrialsPerPoint,
       })),
+      requirePairedV6: true,
+      sweepTrialCount: sweepTrials.length,
+      abiCheckCallsAtN0: PROBE_ABI_MULDIV_CALLS,
       sameNConditionComparisons,
     });
 

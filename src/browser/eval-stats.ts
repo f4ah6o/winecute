@@ -967,7 +967,11 @@ export interface ReaggregatedEvalReport {
   sourceSchemaVersion: number | null;
   sourceTimestamp: string | null;
   legacyObservationCompatibility: "CURRENT" | "LEGACY_UNOBSERVED_NONTRAP";
-  sweepPairingCompatibility: "CURRENT_PAIRED_V6" | "LEGACY_MEDIAN_DIFF_ESTIMATE" | "NOT_PRESENT";
+  sweepPairingCompatibility:
+    | "CURRENT_PAIRED_V6"
+    | "LEGACY_MEDIAN_DIFF_ESTIMATE"
+    | "MISSING_SWEEP_TRIALS_V6"
+    | "NOT_PRESENT";
   totalTrials: number;
   eligibleTrialCount: number;
   excludedTrialCount: number;
@@ -1368,7 +1372,9 @@ export function computeSameNConditionComparisons(
         const f = fList[0];
         const t = tList[0];
         if (!f || !t) {
-          rejectedReasons.push(`MISSING_PAIR_MEMBER:N=${n}:round=${r}`);
+          const msg = `MISSING_PAIR_MEMBER:N=${n}:round=${r}`;
+          rejectedReasons.push(msg);
+          invalidReasons.push(msg);
           continue;
         }
         if (f.fixtureId !== t.fixtureId || f.inputKey !== t.inputKey) {
@@ -1384,7 +1390,9 @@ export function computeSameNConditionComparisons(
           continue;
         }
         if (!f.ok || f.perfVerdict !== "VALID" || !t.ok || t.perfVerdict !== "VALID") {
-          rejectedReasons.push(`INVALID_TRIAL:N=${n}:round=${r}`);
+          const msg = `INVALID_TRIAL:N=${n}:round=${r}`;
+          rejectedReasons.push(msg);
+          invalidReasons.push(msg);
           continue;
         }
         if (
@@ -1393,7 +1401,9 @@ export function computeSameNConditionComparisons(
           !isFiniteNum(f.totalWallClockMs) ||
           !isFiniteNum(t.totalWallClockMs)
         ) {
-          rejectedReasons.push(`NON_FINITE_METRIC:N=${n}:round=${r}`);
+          const msg = `NON_FINITE_METRIC:N=${n}:round=${r}`;
+          rejectedReasons.push(msg);
+          invalidReasons.push(msg);
           continue;
         }
         guestDeltas.push(t.guestDurationMs - f.guestDurationMs);
@@ -1435,7 +1445,7 @@ export function computeSameNConditionComparisons(
 }
 
 export interface ReaggregatedSweepDiagnostics {
-  mode: "CURRENT_PAIRED_V6" | "LEGACY_MEDIAN_DIFF_ESTIMATE";
+  mode: "CURRENT_PAIRED_V6" | "LEGACY_MEDIAN_DIFF_ESTIMATE" | "MISSING_SWEEP_TRIALS_V6";
   note: string;
   pairedSweepPoints: PairedSweepPointStats[] | null;
   sameNConditionComparisons: SameNConditionComparison[] | null;
@@ -1531,19 +1541,39 @@ export function reaggregateEvalReport(
       legacyUnpairedEstimatePoints: null,
     };
   } else if (obj.diagnostics && Array.isArray(obj.diagnostics.iterationSweep) && obj.diagnostics.iterationSweep.length > 0) {
-    sweepPairingCompatibility = "LEGACY_MEDIAN_DIFF_ESTIMATE";
+    if (sourceSchemaVersion !== null && sourceSchemaVersion >= 6) {
+      sweepPairingCompatibility = "MISSING_SWEEP_TRIALS_V6";
+      diagnosticsSweepReaggregation = {
+        mode: "MISSING_SWEEP_TRIALS_V6",
+        note: "schemaVersion >= 6 report is missing required diagnostics.sweepTrials; refusing to treat as legacy or fabricate paired deltas",
+        pairedSweepPoints: null,
+        sameNConditionComparisons: null,
+        legacyUnpairedEstimatePoints: null,
+      };
+    } else {
+      sweepPairingCompatibility = "LEGACY_MEDIAN_DIFF_ESTIMATE";
+      diagnosticsSweepReaggregation = {
+        mode: "LEGACY_MEDIAN_DIFF_ESTIMATE",
+        note: "Legacy report (schemaVersion <= 5) lacks per-round sweepTrials; retained only as unpaired median(N) - median(0) estimate without fabricating paired deltas",
+        pairedSweepPoints: null,
+        sameNConditionComparisons: null,
+        legacyUnpairedEstimatePoints: obj.diagnostics.iterationSweep.map((pt) => ({
+          condition: pt.condition,
+          iterations: pt.iterations,
+          medianGuestDurationMs: pt.medianGuestDurationMs,
+          legacyUnpairedGuestLoopOverZeroMs: pt.guestLoopOverZeroMs,
+          legacyUnpairedNsPerCall: pt.nsPerCall,
+        })),
+      };
+    }
+  } else if (obj.diagnostics && sourceSchemaVersion !== null && sourceSchemaVersion >= 6) {
+    sweepPairingCompatibility = "MISSING_SWEEP_TRIALS_V6";
     diagnosticsSweepReaggregation = {
-      mode: "LEGACY_MEDIAN_DIFF_ESTIMATE",
-      note: "Legacy report (schemaVersion <= 5) lacks per-round sweepTrials; retained only as unpaired median(N) - median(0) estimate without fabricating paired deltas",
+      mode: "MISSING_SWEEP_TRIALS_V6",
+      note: "schemaVersion >= 6 report includes diagnostics without sweepTrials; missing-evidence condition flagged",
       pairedSweepPoints: null,
       sameNConditionComparisons: null,
-      legacyUnpairedEstimatePoints: obj.diagnostics.iterationSweep.map((pt) => ({
-        condition: pt.condition,
-        iterations: pt.iterations,
-        medianGuestDurationMs: pt.medianGuestDurationMs,
-        legacyUnpairedGuestLoopOverZeroMs: pt.guestLoopOverZeroMs,
-        legacyUnpairedNsPerCall: pt.nsPerCall,
-      })),
+      legacyUnpairedEstimatePoints: null,
     };
   }
 

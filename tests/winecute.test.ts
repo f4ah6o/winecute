@@ -1965,4 +1965,67 @@ test("Round 7 PR A: balanced N-sweep schedule, per-round paired deltas (no negat
   assert.equal(reaggV6.sweepPairingCompatibility, "CURRENT_PAIRED_V6");
   assert.ok(Array.isArray(reaggV6.diagnosticsSweepReaggregation?.pairedSweepPoints));
   assert.ok(Array.isArray(reaggV6.diagnosticsSweepReaggregation?.sameNConditionComparisons));
+
+  // 6. Regression for Subagent E review findings:
+  //    (a) schemaVersion 6 with missing/empty sweepTrials MUST be flagged MISSING_SWEEP_TRIALS_V6 (not LEGACY)
+  const truncatedV6 = {
+    schemaVersion: 6,
+    timestamp: "2026-12-26T01:00:00Z",
+    trials: legacyV5.trials,
+    diagnostics: {
+      sweepTrials: [],
+      iterationSweep: legacyV5.diagnostics.iterationSweep,
+    },
+  };
+  const reaggTruncV6 = reaggregateEvalReport(truncatedV6, { minRequiredPairs: 1 });
+  assert.equal(reaggTruncV6.sweepPairingCompatibility, "MISSING_SWEEP_TRIALS_V6");
+  assert.equal(reaggTruncV6.diagnosticsSweepReaggregation?.pairedSweepPoints, null);
+
+  //    (b) judgeDiagnostics with requirePairedV6 MUST reject wrong expectedMulDivCalls for A and omitted paired fields
+  const badDiag = judgeDiagnostics({
+    requested: true,
+    expectedConditions: ["A_upstream_execute_standard"],
+    expectedIterations: [0, 1000],
+    expectedTrialsPerPoint: 1,
+    warmups: [{ key: "DIAG_A:warm", ok: true, error: null }],
+    requirePairedV6: true,
+    sweepTrialCount: 0,
+    points: [
+      {
+        condition: "A_upstream_execute_standard",
+        iterations: 0,
+        expectedMulDivCalls: 10, // WRONG for baseline A (must be 0)
+        expectedTrialsPerPoint: 1,
+        trials: 1,
+        passCount: 1,
+        validPerfCount: 1,
+        medianGuestDurationMs: 100,
+        medianTotalWallClockMs: 250,
+        guestLoopOverZeroMs: 0,
+        nsPerCall: null,
+        subTrialIds: ["d1"],
+        subTrialFailures: [],
+      },
+      {
+        condition: "A_upstream_execute_standard",
+        iterations: 1000,
+        expectedMulDivCalls: 0,
+        expectedTrialsPerPoint: 1,
+        trials: 1,
+        passCount: 1,
+        validPerfCount: 1,
+        medianGuestDurationMs: 105,
+        medianTotalWallClockMs: 255,
+        guestLoopOverZeroMs: 5,
+        nsPerCall: 5000,
+        subTrialIds: ["d2"],
+        subTrialFailures: [],
+      },
+    ],
+  });
+  assert.equal(badDiag.status, "FAIL");
+  assert.ok(badDiag.reasons.some((r) => r.startsWith("DIAG_EXPECTED_MULDIV_CALLS_MISMATCH")));
+  assert.ok(badDiag.reasons.some((r) => r.startsWith("DIAG_MISSING_VALID_PAIR_COUNT")));
+  assert.ok(badDiag.reasons.some((r) => r.startsWith("DIAG_SWEEP_TRIAL_COUNT_MISMATCH")));
+  assert.ok(badDiag.reasons.includes("DIAG_MISSING_SAME_N_COMPARISONS"));
 });
