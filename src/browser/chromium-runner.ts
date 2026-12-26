@@ -1,11 +1,11 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { sha256Bytes } from "../inventory/inventory.ts";
 import type { DeliveryPlanV1 } from "../plan/planner.ts";
-import { startDeliveryServer } from "./delivery-server.ts";
+import { startDeliveryServer, Win32PrelaunchVerifyError } from "./delivery-server.ts";
 import type {
   AssetProvenanceRecord,
   DeliveryMode,
@@ -13,6 +13,18 @@ import type {
   RunningDeliveryServer,
   ServerTransferSummary,
 } from "./delivery-server.ts";
+import {
+  buildTestOnlyFaultDeltaMulDivWasm,
+  buildTestOnlySingleCallPerturbMulDivWasm,
+  computeExpectedProbeAChecksum,
+} from "./test-wasm.ts";
+export {
+  buildTestOnlyFaultDeltaMulDivWasm,
+  buildTestOnlySingleCallPerturbMulDivWasm,
+  computeExpectedProbeAChecksum,
+};
+
+const PROBE_ABI_MULDIV_CALLS = 10;
 import {
   judgeNegativeTest,
   judgeNormalTrial,
@@ -114,6 +126,11 @@ export interface ChromiumTrialResult {
   muldivWasmCalls: number;
   fixtureMulDivCalls: number;
   internalMulDivCalls: number;
+  attemptedMulDivCalls: number;
+  handledMulDivCalls: number;
+  committedMulDivCalls: number;
+  failedMulDivCalls: number;
+  delegatedMulDivCalls: number;
   hookBound: boolean;
   doneMarkerSeen: boolean;
   deliveryPrepMs: number | null;
@@ -165,6 +182,19 @@ export interface ConditionSummaryStats {
   checksums: string[];
 }
 
+export interface ArtifactIdentifiers {
+  win32MbtCommit: string | null;
+  win32WasmSha256: string | null;
+  win32CapabilitiesSha256: string | null;
+  executePatchSha256: string | null;
+  probeExeSha256: string;
+  probeHelperDllSha256: string;
+  probeBranchBDllSha256: string | null;
+  faultProbeExeSha256: string | null;
+  postCommitFaultProbeExeSha256: string | null;
+  processWasmSha256: string | null;
+}
+
 export interface BrowserEvalReport {
   schemaVersion: 3;
   kind: "chromium_execute_smoke_ab" | "chromium_execute_integrated_abcd";
@@ -175,6 +205,7 @@ export interface BrowserEvalReport {
   executeOutDir: string;
   unmodifiedExecuteOutDir: string | null;
   specializedDistDir: string;
+  artifactIdentifiers: ArtifactIdentifiers;
   referenceOracles: Record<string, ReferenceOracle>;
   oracleErrors: string[];
   warmups: Array<{ key: string; ok: boolean; error: string | null; cachedRequestsOnNext?: number }>;
@@ -185,30 +216,6 @@ export interface BrowserEvalReport {
   negativeTests: NegativeTestJudgment[];
   scheduleReasons: string[];
   allPassed: boolean;
-}
-
-/**
- * Constructs a minimal valid 0-import WebAssembly binary exporting
- * `win32_mul_div(a: i32, b: i32, c: i32) -> i32` that returns `((a ^ b ^ c) + 1)`.
- * Used ONLY in Negative Test #8 to prove that swapping the Wasm binary changes
- * the guest's emitted CHECKSUM without any fault-delta hook in the distribution build.
- */
-export function buildTestOnlyFaultDeltaMulDivWasm(): Buffer {
-  return Buffer.from([
-    // Magic + Version
-    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    // Type section (1): 1 func type (i32, i32, i32) -> i32
-    0x01, 0x08, 0x01, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f,
-    // Function section (3): 1 function of type 0
-    0x03, 0x02, 0x01, 0x00,
-    // Export section (7): export "win32_mul_div" -> func 0
-    0x07, 0x11, 0x01, 0x0d,
-    0x77, 0x69, 0x6e, 0x33, 0x32, 0x5f, 0x6d, 0x75, 0x6c, 0x5f, 0x64, 0x69, 0x76,
-    0x00, 0x00,
-    // Code section (10): (local.get 0 ^ local.get 1 ^ local.get 2) + 1
-    0x0a, 0x0f, 0x01, 0x0d, 0x00,
-    0x20, 0x00, 0x20, 0x01, 0x73, 0x20, 0x02, 0x73, 0x41, 0x01, 0x6a, 0x0b,
-  ]);
 }
 
 function safeRemoveDir(dir: string): void {
@@ -291,9 +298,10 @@ export function runHostWineOracle(params: {
       `Host Wine oracle output invalid for branch=${params.branch}: ${parsed.reasons.join(", ")}`,
     );
   }
-  if (parsed.muldivCalls !== params.iterations) {
+  const expectedOracleCalls = params.iterations + PROBE_ABI_MULDIV_CALLS;
+  if (parsed.muldivCalls !== expectedOracleCalls) {
     throw new Error(
-      `Host Wine oracle MulDiv count mismatch: expected=${params.iterations}, actual=${parsed.muldivCalls}`,
+      `Host Wine oracle MulDiv count mismatch: expected=${expectedOracleCalls}, actual=${parsed.muldivCalls}`,
     );
   }
   return {
@@ -650,6 +658,16 @@ export async function runSingleChromiumTrial(params: {
       muldivWasmCalls: number;
       fixtureMulDivCalls?: number;
       internalMulDivCalls?: number;
+      win32MbtStats?: {
+        fixtureMulDivCalls?: number;
+        internalMulDivCalls?: number;
+        attempted?: number;
+        handled?: number;
+        committed?: number;
+        failed?: number;
+        delegated?: number;
+        hookBound?: boolean;
+      };
       hookBound?: boolean;
     }>(
       async () => {
@@ -710,9 +728,16 @@ export async function runSingleChromiumTrial(params: {
     const cachedRequests = recordsList.filter((r) => r.fromDiskCache).length;
     const failedRequests = recordsList.filter((r) => r.failed).length;
     const allWorkerErrors = [...(pageResult.workerErrors ?? []), ...cdpWorkerErrors];
-    const fixtureMulDivCalls = pageResult.fixtureMulDivCalls ?? pageResult.muldivWasmCalls ?? 0;
-    const internalMulDivCalls = pageResult.internalMulDivCalls ?? 0;
-    const hookBound = Boolean(pageResult.hookBound);
+    const statsObj = pageResult.win32MbtStats;
+    const fixtureMulDivCalls =
+      statsObj?.fixtureMulDivCalls ?? pageResult.fixtureMulDivCalls ?? pageResult.muldivWasmCalls ?? 0;
+    const internalMulDivCalls = statsObj?.internalMulDivCalls ?? pageResult.internalMulDivCalls ?? 0;
+    const attemptedMulDivCalls = statsObj?.attempted ?? fixtureMulDivCalls + internalMulDivCalls;
+    const handledMulDivCalls = statsObj?.handled ?? fixtureMulDivCalls + internalMulDivCalls;
+    const committedMulDivCalls = statsObj?.committed ?? handledMulDivCalls;
+    const failedMulDivCalls = statsObj?.failed ?? 0;
+    const delegatedMulDivCalls = statsObj?.delegated ?? 0;
+    const hookBound = Boolean(statsObj?.hookBound ?? pageResult.hookBound);
 
     const windowAt = (cutoffEpochMs: number | null): TransferWindowSnapshot => {
       if (cutoffEpochMs === null) {
@@ -835,6 +860,11 @@ export async function runSingleChromiumTrial(params: {
       muldivWasmCalls: fixtureMulDivCalls,
       fixtureMulDivCalls,
       internalMulDivCalls,
+      attemptedMulDivCalls,
+      handledMulDivCalls,
+      committedMulDivCalls,
+      failedMulDivCalls,
+      delegatedMulDivCalls,
       hookBound,
       doneMarkerSeen: judgment.parsed.doneMarkerCount === 1,
       deliveryPrepMs: pageResult.deliveryPrepMs,
@@ -900,6 +930,11 @@ export async function runSingleChromiumTrial(params: {
       muldivWasmCalls: 0,
       fixtureMulDivCalls: 0,
       internalMulDivCalls: 0,
+      attemptedMulDivCalls: 0,
+      handledMulDivCalls: 0,
+      committedMulDivCalls: 0,
+      failedMulDivCalls: 0,
+      delegatedMulDivCalls: 0,
       hookBound: false,
       doneMarkerSeen: false,
       deliveryPrepMs: null,
@@ -975,8 +1010,11 @@ const REQUIRED_DELIVERY_NEGATIVE_TESTS = [
 const REQUIRED_WIN32_NEGATIVE_TESTS = [
   "win32_disconnected_hook_fails_despite_matching_checksum",
   "win32_fault_delta_wasm_changes_guest_checksum",
+  "win32_single_call_perturb_exact_checksum",
   "win32_wasm_sha256_mismatch_rejects_before_launch",
+  "win32_build_record_disk_swap_rejects_before_launch",
   "win32_precommit_fault_zero_delegations",
+  "win32_postcommit_fault_no_fallback",
 ];
 
 interface ConditionSpec {
@@ -996,10 +1034,12 @@ export async function runBrowserEvalSuite(options: {
   probeHelperDllPath: string;
   probeBranchBDllPath?: string;
   faultProbeExePath?: string;
+  postCommitFaultProbeExePath?: string;
   specializedDistDir: string;
   planPath?: string;
   win32WasmPath?: string;
   win32CapabilitiesPath?: string;
+  win32BuildRecordPath?: string;
   seed?: number;
   iterations?: number;
   trialsCold?: number;
@@ -1011,9 +1051,41 @@ export async function runBrowserEvalSuite(options: {
   const { bin: chromeBin, version: chromeVersion } = findChromeBinary(options.chromeBin);
   const seed = options.seed ?? 42;
   const iterations = options.iterations ?? 100000;
+  const expectedTotalMulDivCalls = iterations + PROBE_ABI_MULDIV_CALLS;
   const isIntegratedAbcd = Boolean(options.win32WasmPath && options.win32CapabilitiesPath);
   const trialsCold = options.trialsCold ?? (isIntegratedAbcd ? 5 : 3);
   const trialsWarm = options.trialsWarm ?? (isIntegratedAbcd ? 5 : 3);
+
+  let expectedWin32WasmSha256: string | undefined;
+  let buildRecordCommit: string | null = null;
+  if (options.win32BuildRecordPath && existsSync(options.win32BuildRecordPath)) {
+    const rec = JSON.parse(readFileSync(options.win32BuildRecordPath, "utf8")) as {
+      wasmSha256?: string;
+      commitSha?: string;
+    };
+    if (typeof rec.wasmSha256 === "string" && /^[0-9a-f]{64}$/i.test(rec.wasmSha256)) {
+      expectedWin32WasmSha256 = rec.wasmSha256.toLowerCase();
+    }
+    if (typeof rec.commitSha === "string") {
+      buildRecordCommit = rec.commitSha;
+    }
+  }
+
+  const hashIfExists = (p?: string): string | null =>
+    p && existsSync(p) ? sha256Bytes(new Uint8Array(readFileSync(path.resolve(p)))) : null;
+  const patchFilePath = path.resolve("patches", "execute-win32-mbt-muldiv.patch");
+  const artifactIdentifiers: ArtifactIdentifiers = {
+    win32MbtCommit: buildRecordCommit,
+    win32WasmSha256: hashIfExists(options.win32WasmPath),
+    win32CapabilitiesSha256: hashIfExists(options.win32CapabilitiesPath),
+    executePatchSha256: hashIfExists(patchFilePath),
+    probeExeSha256: sha256Bytes(new Uint8Array(readFileSync(path.resolve(options.probeExePath)))),
+    probeHelperDllSha256: sha256Bytes(new Uint8Array(readFileSync(path.resolve(options.probeHelperDllPath)))),
+    probeBranchBDllSha256: hashIfExists(options.probeBranchBDllPath),
+    faultProbeExeSha256: hashIfExists(options.faultProbeExePath),
+    postCommitFaultProbeExeSha256: hashIfExists(options.postCommitFaultProbeExePath),
+    processWasmSha256: hashIfExists(path.join(options.executeOutDir, "assets", "process.wasm")),
+  };
 
   const conditions: ConditionSpec[] = [];
   if (options.unmodifiedExecuteOutDir && existsSync(options.unmodifiedExecuteOutDir)) {
@@ -1055,7 +1127,7 @@ export async function runBrowserEvalSuite(options: {
         executeVariant: "patched_hook_enabled",
         executeOutDir: options.executeOutDir,
         enableWin32MbtMulDiv: true,
-        expectedMuldivWasmCalls: iterations,
+        expectedMuldivWasmCalls: expectedTotalMulDivCalls,
         expectHookBound: true,
       },
       {
@@ -1064,7 +1136,7 @@ export async function runBrowserEvalSuite(options: {
         executeVariant: "patched_hook_enabled",
         executeOutDir: options.executeOutDir,
         enableWin32MbtMulDiv: true,
-        expectedMuldivWasmCalls: iterations,
+        expectedMuldivWasmCalls: expectedTotalMulDivCalls,
         expectHookBound: true,
       },
     );
@@ -1139,6 +1211,7 @@ export async function runBrowserEvalSuite(options: {
         ? path.resolve(options.unmodifiedExecuteOutDir)
         : null,
       specializedDistDir: path.resolve(options.specializedDistDir),
+      artifactIdentifiers,
       referenceOracles,
       oracleErrors,
       warmups,
@@ -1165,6 +1238,7 @@ export async function runBrowserEvalSuite(options: {
           probeBranchBDllPath: options.probeBranchBDllPath,
           specializedDistDir: cond.mode === "specialized" ? options.specializedDistDir : undefined,
           win32WasmPath: cond.enableWin32MbtMulDiv ? options.win32WasmPath : undefined,
+          expectedWin32WasmSha256: cond.enableWin32MbtMulDiv ? expectedWin32WasmSha256 : undefined,
           win32CapabilitiesPath: cond.enableWin32MbtMulDiv ? options.win32CapabilitiesPath : undefined,
           enableWin32MbtMulDiv: cond.enableWin32MbtMulDiv,
           cacheControl: "no-store",
@@ -1232,6 +1306,7 @@ export async function runBrowserEvalSuite(options: {
           probeBranchBDllPath: options.probeBranchBDllPath,
           specializedDistDir: cond.mode === "specialized" ? options.specializedDistDir : undefined,
           win32WasmPath: cond.enableWin32MbtMulDiv ? options.win32WasmPath : undefined,
+          expectedWin32WasmSha256: cond.enableWin32MbtMulDiv ? expectedWin32WasmSha256 : undefined,
           win32CapabilitiesPath: cond.enableWin32MbtMulDiv ? options.win32CapabilitiesPath : undefined,
           enableWin32MbtMulDiv: cond.enableWin32MbtMulDiv,
           cacheControl: "public, max-age=3600",
@@ -1398,6 +1473,12 @@ export async function runBrowserEvalSuite(options: {
           branchBSucceededOnNormal: extra?.branchBSucceededOnNormal,
           fixtureMulDivCalls: trial.fixtureMulDivCalls,
           internalMulDivCalls: trial.internalMulDivCalls,
+          attemptedMulDivCalls: trial.attemptedMulDivCalls,
+          handledMulDivCalls: trial.handledMulDivCalls,
+          committedMulDivCalls: trial.committedMulDivCalls,
+          failedMulDivCalls: trial.failedMulDivCalls,
+          delegatedMulDivCalls: trial.delegatedMulDivCalls,
+          actualChecksum: trial.checksum,
           hookBound: trial.hookBound,
           normalTrialReasons: trial.judgmentReasons,
         });
@@ -1633,17 +1714,20 @@ export async function runBrowserEvalSuite(options: {
         "a",
         {
           oracleForTrial: oracleA,
-          expectedMuldivWasmCalls: iterations,
+          expectedMuldivWasmCalls: expectedTotalMulDivCalls,
           expectHookBound: true,
         },
       );
 
-      // 8. Test-only +1 delta Wasm binary (no fault-delta hook in distribution build) -> guest CHECKSUM changes -> MUST FAIL
+      // 8. Test-only all-calls XOR+1 Wasm binary -> guest CHECKSUM changes -> MUST FAIL
+      const allCallsFaultWasm = buildTestOnlyFaultDeltaMulDivWasm();
       await runNegativeCase(
         {
           name: "win32_fault_delta_wasm_changes_guest_checksum",
           expectSuccess: false,
-          expectedExactFixtureMulDivCalls: iterations,
+          expectedExactFixtureMulDivCalls: expectedTotalMulDivCalls,
+          expectedExactCommitted: expectedTotalMulDivCalls,
+          expectedExactDelegated: 0,
           requireHookBound: true,
           requireNormalTrialReasonPrefix: "CHECKSUM_MISMATCH",
         },
@@ -1654,19 +1738,60 @@ export async function runBrowserEvalSuite(options: {
           probeHelperDllPath: options.probeHelperDllPath,
           probeBranchBDllPath: options.probeBranchBDllPath,
           specializedDistDir: options.specializedDistDir,
-          win32WasmBytesOverride: buildTestOnlyFaultDeltaMulDivWasm(),
+          win32WasmBytesOverride: allCallsFaultWasm,
+          testOnlyExpectedWin32WasmSha256: sha256Bytes(allCallsFaultWasm),
           win32CapabilitiesPath: options.win32CapabilitiesPath,
           enableWin32MbtMulDiv: true,
         },
         "a",
         {
           oracleForTrial: oracleA,
-          expectedMuldivWasmCalls: iterations,
+          expectedMuldivWasmCalls: expectedTotalMulDivCalls,
           expectHookBound: true,
         },
       );
 
-      // 9. Corrupted win32_mbt.wasm SHA-256 mismatch -> rejected before launch (0 calls)
+      // 11. Single-call +1 fault-delta Wasm (target count=1 at iteration 1) -> exact independently computed CHECKSUM -> original verdict FAIL
+      const singlePerturbExpected = computeExpectedProbeAChecksum({
+        seed,
+        iterations,
+        perturbAtIteration: 1,
+        perturbDelta: 1,
+      });
+      const [tA, tB, tC] = singlePerturbExpected.targetTuple!;
+      const singlePerturbWasm = buildTestOnlySingleCallPerturbMulDivWasm(tA, tB, tC);
+      await runNegativeCase(
+        {
+          name: "win32_single_call_perturb_exact_checksum",
+          expectSuccess: false,
+          expectedExactFixtureMulDivCalls: expectedTotalMulDivCalls,
+          expectedExactCommitted: expectedTotalMulDivCalls,
+          expectedExactDelegated: 0,
+          expectedExactChecksum: singlePerturbExpected.checksum,
+          requireHookBound: true,
+          requireNormalTrialReasonPrefix: "CHECKSUM_MISMATCH",
+        },
+        {
+          mode: "specialized",
+          executeOutDir: options.executeOutDir,
+          probeExePath: options.probeExePath,
+          probeHelperDllPath: options.probeHelperDllPath,
+          probeBranchBDllPath: options.probeBranchBDllPath,
+          specializedDistDir: options.specializedDistDir,
+          win32WasmBytesOverride: singlePerturbWasm,
+          testOnlyExpectedWin32WasmSha256: sha256Bytes(singlePerturbWasm),
+          win32CapabilitiesPath: options.win32CapabilitiesPath,
+          enableWin32MbtMulDiv: true,
+        },
+        "a",
+        {
+          oracleForTrial: oracleA,
+          expectedMuldivWasmCalls: expectedTotalMulDivCalls,
+          expectHookBound: true,
+        },
+      );
+
+      // 9. Corrupted win32_mbt.wasm SHA-256 mismatch (in-transit) -> rejected before launch (0 calls)
       await runNegativeCase(
         {
           name: "win32_wasm_sha256_mismatch_rejects_before_launch",
@@ -1677,6 +1802,7 @@ export async function runBrowserEvalSuite(options: {
           expectedHttpStatus: 200,
           expectedExactFixtureMulDivCalls: 0,
           expectedMaxTotalMulDivCalls: 0,
+          expectedExactCommitted: 0,
         },
         {
           mode: "specialized",
@@ -1686,6 +1812,7 @@ export async function runBrowserEvalSuite(options: {
           probeBranchBDllPath: options.probeBranchBDllPath,
           specializedDistDir: options.specializedDistDir,
           win32WasmPath: options.win32WasmPath,
+          expectedWin32WasmSha256,
           win32CapabilitiesPath: options.win32CapabilitiesPath,
           enableWin32MbtMulDiv: true,
           corruptAsset: "win32_mbt.wasm",
@@ -1693,7 +1820,78 @@ export async function runBrowserEvalSuite(options: {
         "a",
       );
 
-      // 10. Pre-commit fault (RSP=0x1000 jump into kernelbase.dll!MulDiv) -> access violation + 0 delegations
+      // 12. Same-ABI swapped Wasm on disk vs independent build record SHA-256 -> rejected BEFORE launch
+      {
+        const swapDir = mkdtempSync(path.join(os.tmpdir(), "winecute-disk-swap-"));
+        const swapWasmPath = path.join(swapDir, "swapped_same_abi.wasm");
+        writeFileSync(swapWasmPath, allCallsFaultWasm);
+        const buildSha = expectedWin32WasmSha256 ?? artifactIdentifiers.win32WasmSha256 ?? "";
+        let caughtFailure: StructuredFailure | null = null;
+        try {
+          const srv = await startDeliveryServer({
+            mode: "specialized",
+            executeOutDir: options.executeOutDir,
+            probeExePath: options.probeExePath,
+            probeHelperDllPath: options.probeHelperDllPath,
+            probeBranchBDllPath: options.probeBranchBDllPath,
+            specializedDistDir: options.specializedDistDir,
+            win32WasmPath: swapWasmPath,
+            expectedWin32WasmSha256: buildSha,
+            win32CapabilitiesPath: options.win32CapabilitiesPath,
+            enableWin32MbtMulDiv: true,
+          });
+          await srv.close();
+        } catch (err) {
+          if (err instanceof Win32PrelaunchVerifyError) {
+            caughtFailure = {
+              phase: err.phase,
+              errorCode: err.errorCode,
+              targetUrl: err.targetUrl,
+              httpStatus: null,
+              message: err.message,
+            };
+          } else {
+            caughtFailure = {
+              phase: "setup",
+              errorCode: "UNEXPECTED_PRELAUNCH_ERROR",
+              targetUrl: null,
+              httpStatus: null,
+              message: err instanceof Error ? err.message : String(err),
+            };
+          }
+        } finally {
+          safeRemoveDir(swapDir);
+        }
+        negativeTests.push(
+          judgeNegativeTest(
+            {
+              name: "win32_build_record_disk_swap_rejects_before_launch",
+              expectSuccess: false,
+              expectedPhase: "prelaunch_verify",
+              expectedErrorCode: "WIN32_WASM_BUILD_RECORD_MISMATCH",
+              expectedTargetUrl: "/win32_mbt.wasm",
+              expectedExactFixtureMulDivCalls: 0,
+              expectedMaxTotalMulDivCalls: 0,
+              expectedExactCommitted: 0,
+            },
+            {
+              trialId: "neg_win32_build_record_disk_swap_rejects_before_launch",
+              trialOk: caughtFailure === null,
+              exitCode: caughtFailure === null ? 0 : -1,
+              stdout: "",
+              failure: caughtFailure,
+              serverNotFoundUrls: [],
+              server200Urls: [],
+              fixtureMulDivCalls: 0,
+              internalMulDivCalls: 0,
+              committedMulDivCalls: 0,
+              delegatedMulDivCalls: 0,
+            },
+          ),
+        );
+      }
+
+      // 10. Pre-commit fault (RSP=0x1000 jump into kernelbase.dll!MulDiv) -> access violation + 0 committed/delegated
       if (options.faultProbeExePath && existsSync(options.faultProbeExePath)) {
         await runNegativeCase(
           {
@@ -1705,6 +1903,8 @@ export async function runBrowserEvalSuite(options: {
             forbidGuestOutputSubstring: "WINECUTE_FAULT_PROBE_UNEXPECTED_RETURN",
             expectedExactFixtureMulDivCalls: 0,
             expectedMaxTotalMulDivCalls: 0,
+            expectedExactCommitted: 0,
+            expectedExactDelegated: 0,
             requireHookBound: true,
           },
           {
@@ -1715,6 +1915,7 @@ export async function runBrowserEvalSuite(options: {
             probeBranchBDllPath: options.probeBranchBDllPath,
             specializedDistDir: options.specializedDistDir,
             win32WasmPath: options.win32WasmPath,
+            expectedWin32WasmSha256,
             win32CapabilitiesPath: options.win32CapabilitiesPath,
             enableWin32MbtMulDiv: true,
           },
@@ -1730,6 +1931,47 @@ export async function runBrowserEvalSuite(options: {
           targetUrl: null,
           httpStatus: null,
           trialId: "neg_win32_precommit_fault_zero_delegations",
+        });
+      }
+
+      // 13. Post-commit fault (valid RSP, unmapped return address 0x1000) -> committed=1, delegated=0, non-zero exit (no fallback)
+      if (options.postCommitFaultProbeExePath && existsSync(options.postCommitFaultProbeExePath)) {
+        await runNegativeCase(
+          {
+            name: "win32_postcommit_fault_no_fallback",
+            expectSuccess: false,
+            expectedPhase: "guest_exec",
+            expectedGuestExitCodeNonZero: true,
+            expectedGuestOutputSubstring: "WINECUTE_POSTCOMMIT_FAULT_START",
+            forbidGuestOutputSubstring: "WINECUTE_POSTCOMMIT_FAULT_UNEXPECTED_RETURN",
+            expectedExactCommitted: 1,
+            expectedExactDelegated: 0,
+            requireHookBound: true,
+          },
+          {
+            mode: "specialized",
+            executeOutDir: options.executeOutDir,
+            probeExePath: options.postCommitFaultProbeExePath,
+            probeHelperDllPath: options.probeHelperDllPath,
+            probeBranchBDllPath: options.probeBranchBDllPath,
+            specializedDistDir: options.specializedDistDir,
+            win32WasmPath: options.win32WasmPath,
+            expectedWin32WasmSha256,
+            win32CapabilitiesPath: options.win32CapabilitiesPath,
+            enableWin32MbtMulDiv: true,
+          },
+          "a",
+        );
+      } else {
+        negativeTests.push({
+          name: "win32_postcommit_fault_no_fallback",
+          passed: false,
+          reasons: ["MISSING_POSTCOMMIT_FAULT_PROBE_EXE"],
+          phase: "setup",
+          errorCode: "MISSING_POSTCOMMIT_FAULT_PROBE_EXE",
+          targetUrl: null,
+          httpStatus: null,
+          trialId: "neg_win32_postcommit_fault_no_fallback",
         });
       }
     }
@@ -1886,6 +2128,7 @@ export async function runBrowserEvalSuite(options: {
       ? path.resolve(options.unmodifiedExecuteOutDir)
       : null,
     specializedDistDir: path.resolve(options.specializedDistDir),
+    artifactIdentifiers,
     referenceOracles,
     oracleErrors,
     warmups,

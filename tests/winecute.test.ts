@@ -11,8 +11,13 @@ import { packFromPlan } from "../src/pack/packer.ts";
 import { SpecializedDeliveryAdapter, verifyPackedDir } from "../src/verify/verifier.ts";
 import { runPeTrace, serializeTraceJsonl, parseTraceJsonlWithMeta } from "../src/trace/tracer.ts";
 import { runDiagnosticSuite } from "../src/bench/bench.ts";
-import { startDeliveryServer } from "../src/browser/delivery-server.ts";
-import { buildTestOnlyFaultDeltaMulDivWasm } from "../src/browser/chromium-runner.ts";
+import { startDeliveryServer, Win32PrelaunchVerifyError } from "../src/browser/delivery-server.ts";
+import {
+  buildTestOnlyFaultDeltaMulDivWasm,
+  buildTestOnlySingleCallPerturbMulDivWasm,
+  computeExpectedProbeAChecksum,
+} from "../src/browser/chromium-runner.ts";
+import { referenceMulDiv } from "../src/browser/test-wasm.ts";
 import {
   judgeNegativeTest,
   judgeNormalTrial,
@@ -1049,4 +1054,76 @@ test("Round 4 PR A: judgePerformanceValidity separates functional PASS from INVA
   assert.ok(invalid.reasons.some((r) => r.startsWith("CROSS_TRIAL_BLEED")));
   assert.ok(invalid.reasons.includes("CDP_SERVER_RECONCILIATION_FAILED"));
   assert.ok(invalid.reasons.some((r) => r.startsWith("UNEXPLAINED_TRANSFER_DELTA")));
+});
+
+test("Round 4 PR B: single-call +1 perturb Wasm, independent checksum, and pre-launch build-record swap rejection", async () => {
+  // 1. Single-call +1 perturb Wasm matches referenceMulDiv everywhere except ONE exact target call
+  const expected = computeExpectedProbeAChecksum({
+    seed: 42,
+    iterations: 1000,
+    perturbAtIteration: 1,
+    perturbDelta: 1,
+  });
+  const unperturbed = computeExpectedProbeAChecksum({ seed: 42, iterations: 1000 });
+  assert.notEqual(expected.checksum, unperturbed.checksum);
+  assert.ok(expected.targetTuple !== null);
+  const [tA, tB, tC] = expected.targetTuple!;
+
+  const perturbBytes = buildTestOnlySingleCallPerturbMulDivWasm(tA, tB, tC);
+  const mod = await WebAssembly.compile(perturbBytes);
+  assert.equal(WebAssembly.Module.imports(mod).length, 0);
+  const inst = new WebAssembly.Instance(mod, {});
+  const fn = inst.exports.win32_mul_div as (a: number, b: number, c: number) => number;
+
+  const edges: Array<[number, number, number]> = [
+    [3, 5, 2],
+    [1, 1, 2],
+    [-1, 1, 2],
+    [-3, -5, 2],
+    [7, 11, 0],
+    [-2147483648, 0, 1],
+    [0, -2147483648, 1],
+    [-2147483648, 1, 0],
+    [2147483647, 2, 1],
+    [17, 19, 5],
+  ];
+  for (const [a, b, c] of edges) {
+    assert.equal(fn(a, b, c), referenceMulDiv(a, b, c));
+  }
+  // First call on target tuple returns exact +1 delta; second call on same tuple is NOT perturbed (one-shot)
+  assert.equal(fn(tA, tB, tC), (referenceMulDiv(tA, tB, tC) + 1) | 0);
+  assert.equal(fn(tA, tB, tC), referenceMulDiv(tA, tB, tC));
+
+  // 2. Pre-launch build-record SHA-256 verification rejects same-ABI swapped Wasm on disk
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "winecute-prelaunch-"));
+  try {
+    const execOut = path.join(tmp, "exec");
+    mkdirSync(path.join(execOut, "assets"), { recursive: true });
+    writeFileSync(path.join(execOut, "process-group.js"), "export function runProcessGroup() {}");
+    const pePath = path.join(tmp, "probe.exe");
+    const helperPath = path.join(tmp, "probe_helper.dll");
+    const swappedWasmPath = path.join(tmp, "swapped.wasm");
+    writeFileSync(pePath, buildSyntheticPe64());
+    writeFileSync(helperPath, "HELPER");
+    writeFileSync(swappedWasmPath, perturbBytes);
+
+    await assert.rejects(
+      () =>
+        startDeliveryServer({
+          mode: "full",
+          executeOutDir: execOut,
+          probeExePath: pePath,
+          probeHelperDllPath: helperPath,
+          win32WasmPath: swappedWasmPath,
+          expectedWin32WasmSha256: "0".repeat(64),
+          enableWin32MbtMulDiv: true,
+        }),
+      (err: unknown) =>
+        err instanceof Win32PrelaunchVerifyError &&
+        err.phase === "prelaunch_verify" &&
+        err.errorCode === "WIN32_WASM_BUILD_RECORD_MISMATCH",
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
