@@ -71,14 +71,18 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq gcc-mingw-w64-x86-64 wine64
 
-      - name: Build custom x64 probe.exe, probe_fault.exe, probe_helper.dll, and probe_branch_b.dll
+      - name: Build custom x64 probe.exe, probe_fault.exe, probe_helper.dll, probe_branch_b.dll, and geom.exe
         run: |
           x86_64-w64-mingw32-gcc -O2 -shared -Wall -Wextra fixtures/probe/helper.c -o fixtures/probe/probe_helper.dll
           x86_64-w64-mingw32-gcc -O2 -shared -Wall -Wextra fixtures/probe/branch_b.c -o fixtures/probe/probe_branch_b.dll
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe.c -o fixtures/probe/probe.exe -lkernel32
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe_fault.c -o fixtures/probe/probe_fault.exe -lkernel32
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe_postcommit_fault.c -o fixtures/probe/probe_postcommit_fault.exe -lkernel32
-          sha256sum fixtures/probe/probe.exe fixtures/probe/probe_fault.exe fixtures/probe/probe_postcommit_fault.exe fixtures/probe/probe_helper.dll fixtures/probe/probe_branch_b.dll
+          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/geom/geom.c -o fixtures/geom/geom.exe -lkernel32
+          sha256sum fixtures/probe/probe.exe fixtures/probe/probe_fault.exe fixtures/probe/probe_postcommit_fault.exe fixtures/probe/probe_helper.dll fixtures/probe/probe_branch_b.dll fixtures/geom/geom.exe
+          WINE_BIN=$(command -v wine64 || command -v wine)
+          WINEDEBUG=-all "$WINE_BIN" fixtures/geom/geom.exe 1337 1500 a smoke_low
+          WINEDEBUG=-all "$WINE_BIN" fixtures/geom/geom.exe 1337 20000 b smoke_high
 
       - name: Verify README CLI pipeline and isolated diagnostics in clean checkout
         run: |
@@ -158,7 +162,7 @@ jobs:
     timeout-minutes: 55
     env:
       EXECUTE_PINNED_SHA: ec784aa5e7c993f341788901a544722d76882db2
-      EXECUTE_PATCH_TAG: win32-mbt-muldiv-v5
+      EXECUTE_PATCH_TAG: win32-mbt-muldiv-v6
     steps:
       - uses: actions/checkout@v4
 
@@ -285,14 +289,15 @@ jobs:
           "$WINE_BIN" --version
           google-chrome --version
 
-      - name: Build custom x64 probe.exe, probe_fault.exe, probe_helper.dll, and probe_branch_b.dll
+      - name: Build custom x64 probe.exe, probe_fault.exe, probe_helper.dll, probe_branch_b.dll, and geom.exe (Chromium job)
         run: |
           x86_64-w64-mingw32-gcc -O2 -shared -Wall -Wextra fixtures/probe/helper.c -o fixtures/probe/probe_helper.dll
           x86_64-w64-mingw32-gcc -O2 -shared -Wall -Wextra fixtures/probe/branch_b.c -o fixtures/probe/probe_branch_b.dll
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe.c -o fixtures/probe/probe.exe -lkernel32
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe_fault.c -o fixtures/probe/probe_fault.exe -lkernel32
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe_postcommit_fault.c -o fixtures/probe/probe_postcommit_fault.exe -lkernel32
-          sha256sum fixtures/probe/probe.exe fixtures/probe/probe_fault.exe fixtures/probe/probe_postcommit_fault.exe fixtures/probe/probe_helper.dll fixtures/probe/probe_branch_b.dll
+          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/geom/geom.c -o fixtures/geom/geom.exe -lkernel32
+          sha256sum fixtures/probe/probe.exe fixtures/probe/probe_fault.exe fixtures/probe/probe_postcommit_fault.exe fixtures/probe/probe_helper.dll fixtures/probe/probe_branch_b.dll fixtures/geom/geom.exe
 
       - name: Run winecute pipeline on real disjukr/execute assets
         run: |
@@ -397,6 +402,72 @@ jobs:
           fi
           exit "$STATUS"
 
+      - name: Run winecute pipeline for geom.exe and evaluate second PE fixture in Chromium
+        run: |
+          ./bin/winecute inspect fixtures/geom/geom.exe --out /tmp/geom_imports.json
+          ./bin/winecute trace fixtures/geom/geom.exe --runtime /tmp/execute-out/assets --wine-bin "$WINE_BIN" --args "1337 1500 a" --out /tmp/geom_trace.jsonl
+          ./bin/winecute plan \
+            --imports /tmp/geom_imports.json \
+            --inventory /tmp/exec_inventory.json \
+            --trace /tmp/geom_trace.jsonl \
+            --profile online \
+            --runtime-revision "disjukr-execute-$EXECUTE_PINNED_SHA-$EXECUTE_PATCH_TAG" \
+            --exclude-unobserved-optional \
+            --out /tmp/geom_plan_spec.json
+          ./bin/winecute pack --plan /tmp/geom_plan_spec.json --runtime /tmp/execute-out/assets --out /tmp/dist_geom_spec
+          ./bin/winecute verify /tmp/dist_geom_spec
+          set +e
+          ./bin/winecute geom-eval \
+            --execute-out /tmp/execute-out \
+            --pe fixtures/geom/geom.exe \
+            --dist-spec /tmp/dist_geom_spec \
+            --win32-wasm "$WIN32_WASM_PATH" \
+            --win32-capabilities "$WIN32_CAPABILITIES_PATH" \
+            --win32-build-record "$WIN32_BUILD_RECORD_PATH" \
+            --wine-bin "$WINE_BIN" \
+            --trials-cold 5 \
+            --trials-warm 5 \
+            --out /tmp/geom_eval_report.json
+          GEOM_STATUS=$?
+          set -e
+          if [ -f /tmp/geom_eval_report.json ]; then
+            node -e '
+              const fs = require("fs");
+              const r = JSON.parse(fs.readFileSync("/tmp/geom_eval_report.json", "utf8"));
+              const compact = {
+                schemaVersion: r.schemaVersion,
+                kind: r.kind,
+                timestamp: r.timestamp,
+                chromeVersion: r.chromeVersion,
+                geomExeSha256: r.geomExeSha256,
+                win32WasmSha256: r.win32WasmSha256,
+                scopeDisclaimer: r.scopeDisclaimer,
+                allPassed: r.allPassed,
+                presets: {
+                  low: {
+                    oracle: r.presets.low.oracle,
+                    warmups: r.presets.low.warmups,
+                    summary: r.presets.low.summary,
+                    effectDecomposition: r.presets.low.effectDecomposition,
+                    allPassed: r.presets.low.allPassed,
+                  },
+                  high: {
+                    oracle: r.presets.high.oracle,
+                    warmups: r.presets.high.warmups,
+                    summary: r.presets.high.summary,
+                    effectDecomposition: r.presets.high.effectDecomposition,
+                    allPassed: r.presets.high.allPassed,
+                  },
+                },
+                regressionAndNegativeTests: r.regressionAndNegativeTests,
+              };
+              fs.writeFileSync("/tmp/geom_eval_compact.json", JSON.stringify(compact, null, 2));
+              console.log("=== GEOM SECOND FIXTURE SUMMARY ===");
+              console.log(JSON.stringify(compact, null, 2));
+            '
+          fi
+          exit "$GEOM_STATUS"
+
       - name: Upload Chromium evaluation artifacts (always)
         if: always()
         uses: actions/upload-artifact@v4
@@ -406,6 +477,8 @@ jobs:
             /tmp/browser_eval_report.json
             /tmp/browser_eval_summary.json
             /tmp/browser_eval_compact.json
+            /tmp/geom_eval_report.json
+            /tmp/geom_eval_compact.json
             /tmp/exec_plan_spec.json
             /tmp/dist_execute_spec/manifest.v1.json
           if-no-files-found: warn

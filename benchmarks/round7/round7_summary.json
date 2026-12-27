@@ -1,0 +1,133 @@
+{
+  "round": 7,
+  "repository": "f4ah6o/winecute",
+  "pinnedDependencies": {
+    "win32MbtRepo": "f4ah6o/win32.mbt",
+    "win32MbtCommit": "2f4ce53fb09857140927a894916f03593121e61c",
+    "executeRepo": "disjukr/execute",
+    "executeCommit": "ec784aa5e7c993f341788901a544722d76882db2",
+    "executePatchTag": "win32-mbt-muldiv-v6"
+  },
+  "dispatchDistinction": "G/H/I/J invoke MoonBit Wasm at the kwemu execution loop entry check (kwemu_entry), distinct from inlining inside Pulmu-generated blocks.",
+  "scopeDisclaimer": "Measurements are strictly scoped to custom Win64 PE fixtures probe.exe and geom.exe. Do NOT extrapolate to general Windows games or arbitrary Win32 workloads.",
+  "runs": {
+    "round6Reference": {
+      "commit": "92f09b961eeb2db21297c2ab177b806ce20fbe50",
+      "runNumber": 91,
+      "runId": 51926083870,
+      "note": "Separate baseline measurement; never conflate with Round 7 runs."
+    },
+    "prA": {
+      "prNumber": 17,
+      "mergeCommit": "54b1131dd36e619a1951d4247920bfc0afd044fa",
+      "prRunNumber": 95,
+      "prRunId": 51940476000,
+      "prArtifactId": 17909358173,
+      "mainRunNumber": 96,
+      "mainRunId": 51941331503,
+      "conclusion": "success"
+    },
+    "prB": {
+      "prNumber": 18,
+      "mergeCommit": "d183cd68902b527cc5684165f6921a9297db9e72",
+      "prRunNumber": 98,
+      "prRunId": 51942579475,
+      "prArtifactId": 17910213077,
+      "mainRunNumber": 99,
+      "mainRunId": 51943705874,
+      "chromeVersion": "Google Chrome 158.0.8127.88",
+      "conclusion": "success",
+      "coldMediansMs": {
+        "A0": { "wall": 729.70, "guest": 299.66, "firstResponse": 294.74, "deliveryPrep": 101.48 },
+        "A": { "wall": 737.43, "guest": 292.31, "firstResponse": 291.30, "deliveryPrep": 99.77 },
+        "B": { "wall": 721.06, "guest": 296.97, "firstResponse": 304.17, "deliveryPrep": 112.04 },
+        "C": { "wall": 827.67, "guest": 362.46, "firstResponse": 297.95, "deliveryPrep": 109.78 },
+        "D": { "wall": 827.09, "guest": 343.85, "firstResponse": 315.77, "deliveryPrep": 121.96 },
+        "E": { "wall": 836.57, "guest": 344.84, "firstResponse": 307.66, "deliveryPrep": 109.11 },
+        "F": { "wall": 819.35, "guest": 345.07, "firstResponse": 314.40, "deliveryPrep": 112.44 },
+        "G": { "wall": 731.81, "guest": 279.91, "firstResponse": 298.54, "deliveryPrep": 106.38 },
+        "H": { "wall": 718.47, "guest": 279.80, "firstResponse": 317.29, "deliveryPrep": 115.66 },
+        "I": { "wall": 713.54, "guest": 278.87, "firstResponse": 298.26, "deliveryPrep": 101.01 },
+        "J": { "wall": 730.48, "guest": 292.02, "firstResponse": 303.00, "deliveryPrep": 107.29 }
+      },
+      "pairedColdDeltasMs": {
+        "A->G": { "wall": -4.17, "wallIqr": 145.39, "guest": 1.92, "guestIqr": 46.21, "firstResponse": 3.71 },
+        "B->H": { "wall": -5.40, "wallIqr": 79.75, "guest": -14.36, "guestIqr": 23.04, "firstResponse": 6.41 },
+        "G->I": { "wall": -2.47, "wallIqr": 103.74, "guest": -13.07, "guestIqr": 43.17, "firstResponse": -6.58 },
+        "H->J": { "wall": -5.46, "wallIqr": 34.54, "guest": 16.64, "guestIqr": 29.91, "firstResponse": -5.06 },
+        "A->I": { "wall": -15.87, "wallIqr": 71.98, "guest": -10.69, "guestIqr": 29.34, "firstResponse": 2.49 },
+        "B->J": { "wall": -13.63, "wallIqr": 88.62, "guest": 3.34, "guestIqr": 18.65, "firstResponse": -13.79 }
+      },
+      "startupOptPolicy": "opt-in (default: false); cold wall deltas (-2.47 / -5.46 ms) are small relative to cold IQR (34.5-103.7 ms) so no guaranteed speedup is claimed."
+    },
+    "prC": {
+      "prNumber": 19,
+      "measuredCommit": "f634872d7e82d7de0e735a991a864621c6e5486e",
+      "prRunNumber": 100,
+      "prRunId": 51945080709,
+      "prArtifactId": 17912301494,
+      "chromeVersion": "Google Chrome 158.0.8127.88",
+      "conclusion": "success",
+      "geomPresets": {
+        "low": {
+          "seed": 1337,
+          "entities": 1500,
+          "branch": "a",
+          "oracleChecksum": "0x2d5aa01e",
+          "muldivCalls": 3552,
+          "directCalls": 3177,
+          "indirectCalls": 375,
+          "visible": 587,
+          "clipped": 176,
+          "pairedDeltasMs": {
+            "cold": {
+              "A->G": { "wall": 74.46, "wallIqr": 186.15, "guest": -20.33, "guestIqr": 23.22 },
+              "B->H": { "wall": 27.24, "wallIqr": 65.74, "guest": -21.47, "guestIqr": 14.33 },
+              "A->I": { "wall": -31.91, "wallIqr": 42.26, "guest": -26.91, "guestIqr": 20.54 },
+              "B->J": { "wall": -75.98, "wallIqr": 52.43, "guest": -25.22, "guestIqr": 20.83 }
+            },
+            "warm": {
+              "A->G": { "wall": -75.21, "wallIqr": 91.16, "guest": -26.91, "guestIqr": 5.89 },
+              "B->H": { "wall": -89.27, "wallIqr": 86.16, "guest": -24.08, "guestIqr": 23.97 },
+              "A->I": { "wall": -40.38, "wallIqr": 87.50, "guest": -31.99, "guestIqr": 8.52 },
+              "B->J": { "wall": -94.94, "wallIqr": 15.30, "guest": -28.91, "guestIqr": 19.95 }
+            }
+          }
+        },
+        "high": {
+          "seed": 1337,
+          "entities": 20000,
+          "branch": "b",
+          "oracleChecksum": "0xbcbc7402",
+          "muldivCalls": 76030,
+          "directCalls": 49160,
+          "indirectCalls": 26870,
+          "visible": 6872,
+          "clipped": 2289,
+          "pairedDeltasMs": {
+            "cold": {
+              "A->G": { "wall": -74.29, "wallIqr": 115.78, "guest": -39.87, "guestIqr": 21.41 },
+              "B->H": { "wall": -74.35, "wallIqr": 57.55, "guest": -53.80, "guestIqr": 14.39 },
+              "A->I": { "wall": -45.58, "wallIqr": 110.29, "guest": -49.30, "guestIqr": 45.16 },
+              "B->J": { "wall": -19.50, "wallIqr": 21.36, "guest": -42.13, "guestIqr": 11.78 }
+            },
+            "warm": {
+              "A->G": { "wall": -101.64, "wallIqr": 15.82, "guest": -110.28, "guestIqr": 81.91 },
+              "B->H": { "wall": -90.60, "wallIqr": 67.73, "guest": -36.23, "guestIqr": 23.01 }
+            }
+          }
+        }
+      },
+      "regressionAndNegativeTests": {
+        "passed": 4,
+        "total": 4,
+        "names": [
+          "geom_nontrap_process_restart_isolation",
+          "geom_nontrap_opt_disconnected_hook_fails",
+          "geom_nontrap_opt_single_call_perturb_changes_checksum",
+          "geom_nontrap_opt_wasm_sha256_mismatch_rejects_before_launch"
+        ]
+      }
+    }
+  }
+}
