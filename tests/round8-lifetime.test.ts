@@ -404,3 +404,21 @@ test("R007 README Section 5 uses real winecute CLI commands without broken flags
   assert.ok(sec5.includes("./bin/winecute browser-eval"));
   assert.ok(sec5.includes("./bin/winecute geom-eval"));
 });
+
+test("R008 execute patch distinguishes protection/flush invalidation from genuine unmap/remap/non-exec", () => {
+  const patch = readFileSync("patches/execute-win32-mbt-muldiv.patch", "utf8");
+  assert.ok(
+    patch.includes("static uint8_t *win32_mbt_nontrap_host_ptr;"),
+    "Patch must track host backing pointer for bound PC",
+  );
+  assert.ok(
+    patch.includes("static uint8_t *win32_mbt_nontrap_host_ptr_end;"),
+    "Patch must track host backing pointer for PC+7",
+  );
+  assert.ok(
+    patch.includes(
+      "if (!p0 || !p7 || p0 != win32_mbt_nontrap_host_ptr || p7 != win32_mbt_nontrap_host_ptr_end)",
+    ),
+    "invalidate_pages and binding_valid must only retain binding when READ|EXEC mapping and backing host pointers are unchanged",
+  );
+});

@@ -91,12 +91,14 @@ diff --git a/lib/kwemu/patches/0044-amd64-builtin-leaves.patch b/lib/kwemu/patch
 diff --git a/lib/process/core.c b/lib/process/core.c
 --- a/lib/process/core.c
 +++ b/lib/process/core.c
-@@ -169,6 +169,35 @@ EXPORT("bindNativeDxgkFeaturePC") void bind_native_dxgk_feature_pc(uint64_t pc)
+@@ -169,6 +169,37 @@ EXPORT("bindNativeDxgkFeaturePC") void bind_native_dxgk_feature_pc(uint64_t pc)
      if (!native_dxgk_feature_pc) native_dxgk_feature_pc=pc;
  }
  
 +static uint64_t win32_mbt_muldiv_pc;
 +static uint64_t win32_mbt_nontrap_pc;
++static uint8_t *win32_mbt_nontrap_host_ptr;
++static uint8_t *win32_mbt_nontrap_host_ptr_end;
 +static uint64_t win32_mbt_expected_prologue;
 +static uint32_t win32_mbt_prologue_mismatches;
 +static uint32_t win32_mbt_binding_generation;
@@ -127,21 +129,27 @@ diff --git a/lib/process/core.c b/lib/process/core.c
  __attribute__((import_module("browser"),import_name("wow64Module")))
  extern unsigned wow64_module(unsigned op,unsigned handle,unsigned value,unsigned size);
  __attribute__((import_module("browser"),import_name("processRequest")))
-@@ -478,6 +507,13 @@
+@@ -478,6 +509,19 @@
  static uint64_t mapping_version;
  void invalidate_pages(uint64_t start, uint64_t end) {
      ++mapping_version;  /* Also invalidates outstanding software-entry proofs. */
 +    if (win32_mbt_nontrap_pc && start < win32_mbt_nontrap_pc + 8u && end > win32_mbt_nontrap_pc) {
-+        win32_mbt_nontrap_pc = 0;
-+        win32_mbt_expected_prologue = 0;
-+        win32_mbt_binding_map_version = 0;
-+        win32_mbt_unmap_invalidations++;
-+        win32_mbt_last_clear_reason = 1u; /* page_invalidated */
++        uint8_t *p0 = translate(win32_mbt_nontrap_pc, READ | EXEC);
++        uint8_t *p7 = translate(win32_mbt_nontrap_pc + 7u, READ | EXEC);
++        if (!p0 || !p7 || p0 != win32_mbt_nontrap_host_ptr || p7 != win32_mbt_nontrap_host_ptr_end) {
++            win32_mbt_nontrap_pc = 0;
++            win32_mbt_nontrap_host_ptr = 0;
++            win32_mbt_nontrap_host_ptr_end = 0;
++            win32_mbt_expected_prologue = 0;
++            win32_mbt_binding_map_version = 0;
++            win32_mbt_unmap_invalidations++;
++            win32_mbt_last_clear_reason = 1u; /* page_invalidated */
++        }
 +    }
  #ifndef EXECUTE_PULMU_CPU
      for (struct execution_cpu *entry=cpu_list; entry; entry=entry->next) {
          if (!entry->flush_end || start<entry->flush_start) entry->flush_start=start;
-@@ -488,6 +524,255 @@ static uint64_t stack_argument(unsigned offset) {
+@@ -488,6 +532,275 @@ static uint64_t stack_argument(unsigned offset) {
          value |= (uint64_t)*translate(regs.gpr[4]+offset+i,READ) << (8*i);
      return value;
  }
@@ -196,16 +204,22 @@ diff --git a/lib/process/core.c b/lib/process/core.c
 +        return 0u;
 +    }
 +    uint64_t prologue = 0;
++    uint8_t *p0 = 0;
++    uint8_t *p7 = 0;
 +    for (unsigned i = 0; i < 8; i++) {
 +        uint8_t *p = translate(pc + i, READ | EXEC);
 +        if (!p) {
 +            win32_mbt_rejected_invalid_binds++;
 +            return 0u;
 +        }
++        if (i == 0) p0 = p;
++        if (i == 7) p7 = p;
 +        prologue |= (uint64_t)*p << (8 * i);
 +    }
 +    /* Intentionally do NOT patch guest memory with 0xCC (INT3). */
 +    win32_mbt_nontrap_pc = pc;
++    win32_mbt_nontrap_host_ptr = p0;
++    win32_mbt_nontrap_host_ptr_end = p7;
 +    win32_mbt_expected_prologue = prologue;
 +    win32_mbt_prologue_mismatches = 0u;
 +    win32_mbt_binding_generation++;
@@ -230,16 +244,22 @@ diff --git a/lib/process/core.c b/lib/process/core.c
 +        return 0u;
 +    }
 +    uint64_t prologue = 0;
++    uint8_t *p0 = 0;
++    uint8_t *p7 = 0;
 +    for (unsigned i = 0; i < 8; i++) {
 +        uint8_t *p = translate(pc + i, READ | EXEC);
 +        if (!p) {
 +            win32_mbt_rejected_invalid_binds++;
 +            return 0u;
 +        }
++        if (i == 0) p0 = p;
++        if (i == 7) p7 = p;
 +        prologue |= (uint64_t)*p << (8 * i);
 +    }
 +    /* Preserve cumulative counters across same-core re-registration lifecycle tests. */
 +    win32_mbt_nontrap_pc = pc;
++    win32_mbt_nontrap_host_ptr = p0;
++    win32_mbt_nontrap_host_ptr_end = p7;
 +    win32_mbt_expected_prologue = prologue;
 +    win32_mbt_binding_generation++;
 +    win32_mbt_binding_map_version = mapping_version;
@@ -252,6 +272,8 @@ diff --git a/lib/process/core.c b/lib/process/core.c
 +EXPORT("clearWin32MbtMulDivPC") void clear_win32_mbt_muldiv_pc(void) {
 +    win32_mbt_muldiv_pc = 0;
 +    win32_mbt_nontrap_pc = 0;
++    win32_mbt_nontrap_host_ptr = 0;
++    win32_mbt_nontrap_host_ptr_end = 0;
 +    win32_mbt_expected_prologue = 0;
 +    win32_mbt_binding_map_version = 0;
 +    win32_mbt_observed_muldiv_pc = 0;
@@ -266,8 +288,12 @@ diff --git a/lib/process/core.c b/lib/process/core.c
 +}
 +uint32_t win32_mbt_nontrap_binding_valid(uint64_t pc) {
 +    if (!win32_mbt_nontrap_pc || pc != win32_mbt_nontrap_pc) return 0u;
-+    if (!translate(pc, EXEC) || !translate(pc + 7u, EXEC)) {
++    uint8_t *p0 = translate(pc, READ | EXEC);
++    uint8_t *p7 = translate(pc + 7u, READ | EXEC);
++    if (!p0 || !p7 || p0 != win32_mbt_nontrap_host_ptr || p7 != win32_mbt_nontrap_host_ptr_end) {
 +        win32_mbt_nontrap_pc = 0;
++        win32_mbt_nontrap_host_ptr = 0;
++        win32_mbt_nontrap_host_ptr_end = 0;
 +        win32_mbt_expected_prologue = 0;
 +        win32_mbt_binding_map_version = 0;
 +        win32_mbt_unmap_invalidations++;
@@ -297,6 +323,8 @@ diff --git a/lib/process/core.c b/lib/process/core.c
 +    win32_mbt_kwemu_entry_fallbacks++;
 +    /* Immediately invalidate registered PC so a remapped/reused VA or live patch cannot re-trigger delegation. */
 +    win32_mbt_nontrap_pc = 0;
++    win32_mbt_nontrap_host_ptr = 0;
++    win32_mbt_nontrap_host_ptr_end = 0;
 +    win32_mbt_expected_prologue = 0;
 +    win32_mbt_binding_map_version = 0;
 +    win32_mbt_last_clear_reason = 2u; /* prologue_mismatch */
@@ -397,7 +425,7 @@ diff --git a/lib/process/core.c b/lib/process/core.c
  WINE_IMPORT("_cputs") int wine_cputs(const char *);
  WINE_IMPORT("strchr") char *wine_strchr(const char *, int);
  WINE_IMPORT("RtlNtStatusToDosErrorNoTeb") uint32_t wine_error(uint32_t);
-@@ -4010,7 +4295,63 @@
+@@ -4010,7 +4323,63 @@
      if (regs.is_compat && breakpoint_opcode==0xcc && active->wow_leaf_gate) {
          const uint64_t cleanup=regs.rip-1-active->wow_leaf_gate;
          if (cleanup<=20 && !(cleanup&3)) return wow64_leaf_call((unsigned)cleanup);
