@@ -79,10 +79,13 @@ jobs:
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe_fault.c -o fixtures/probe/probe_fault.exe -lkernel32
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe_postcommit_fault.c -o fixtures/probe/probe_postcommit_fault.exe -lkernel32
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/geom/geom.c -o fixtures/geom/geom.exe -lkernel32
-          sha256sum fixtures/probe/probe.exe fixtures/probe/probe_fault.exe fixtures/probe/probe_postcommit_fault.exe fixtures/probe/probe_helper.dll fixtures/probe/probe_branch_b.dll fixtures/geom/geom.exe
+          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/lifetime/lifetime_probe.c -o fixtures/lifetime/lifetime_probe.exe -lkernel32
+          sha256sum fixtures/probe/probe.exe fixtures/probe/probe_fault.exe fixtures/probe/probe_postcommit_fault.exe fixtures/probe/probe_helper.dll fixtures/probe/probe_branch_b.dll fixtures/geom/geom.exe fixtures/lifetime/lifetime_probe.exe
           WINE_BIN=$(command -v wine64 || command -v wine)
           WINEDEBUG=-all "$WINE_BIN" fixtures/geom/geom.exe 1337 1500 a smoke_low
           WINEDEBUG=-all "$WINE_BIN" fixtures/geom/geom.exe 1337 20000 b smoke_high
+          WINEDEBUG=-all "$WINE_BIN" fixtures/lifetime/lifetime_probe.exe 1337 64 a smoke_unmap
+          WINEDEBUG=-all "$WINE_BIN" fixtures/lifetime/lifetime_probe.exe 2026 64 b smoke_mutate
 
       - name: Verify README CLI pipeline and isolated diagnostics in clean checkout
         run: |
@@ -162,7 +165,7 @@ jobs:
     timeout-minutes: 55
     env:
       EXECUTE_PINNED_SHA: ec784aa5e7c993f341788901a544722d76882db2
-      EXECUTE_PATCH_TAG: win32-mbt-muldiv-v6
+      EXECUTE_PATCH_TAG: win32-mbt-muldiv-v7
     steps:
       - uses: actions/checkout@v4
 
@@ -297,7 +300,8 @@ jobs:
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe_fault.c -o fixtures/probe/probe_fault.exe -lkernel32
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/probe/probe_postcommit_fault.c -o fixtures/probe/probe_postcommit_fault.exe -lkernel32
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/geom/geom.c -o fixtures/geom/geom.exe -lkernel32
-          sha256sum fixtures/probe/probe.exe fixtures/probe/probe_fault.exe fixtures/probe/probe_postcommit_fault.exe fixtures/probe/probe_helper.dll fixtures/probe/probe_branch_b.dll fixtures/geom/geom.exe
+          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/lifetime/lifetime_probe.c -o fixtures/lifetime/lifetime_probe.exe -lkernel32
+          sha256sum fixtures/probe/probe.exe fixtures/probe/probe_fault.exe fixtures/probe/probe_postcommit_fault.exe fixtures/probe/probe_helper.dll fixtures/probe/probe_branch_b.dll fixtures/geom/geom.exe fixtures/lifetime/lifetime_probe.exe
 
       - name: Run winecute pipeline on real disjukr/execute assets
         run: |
@@ -468,6 +472,107 @@ jobs:
           fi
           exit "$GEOM_STATUS"
 
+      - name: Run R008 same-core kwemu_entry PC lifetime & live prologue invalidation E2E in Chromium
+        run: |
+          ./bin/winecute inspect fixtures/lifetime/lifetime_probe.exe --out /tmp/lifetime_imports.json
+          ./bin/winecute trace fixtures/lifetime/lifetime_probe.exe --runtime /tmp/execute-out/assets --wine-bin "$WINE_BIN" --args "1337 64 a" --out /tmp/lifetime_trace.jsonl
+          ./bin/winecute plan \
+            --imports /tmp/lifetime_imports.json \
+            --inventory /tmp/exec_inventory.json \
+            --trace /tmp/lifetime_trace.jsonl \
+            --profile online \
+            --runtime-revision "disjukr-execute-$EXECUTE_PINNED_SHA-$EXECUTE_PATCH_TAG" \
+            --exclude-unobserved-optional \
+            --out /tmp/lifetime_plan_spec.json
+          ./bin/winecute pack --plan /tmp/lifetime_plan_spec.json --runtime /tmp/execute-out/assets --out /tmp/dist_lifetime_spec
+          ./bin/winecute verify /tmp/dist_lifetime_spec
+          set +e
+          ./bin/winecute lifetime-eval \
+            --execute-out /tmp/execute-out \
+            --pe fixtures/lifetime/lifetime_probe.exe \
+            --dist-spec /tmp/dist_lifetime_spec \
+            --win32-wasm "$WIN32_WASM_PATH" \
+            --win32-capabilities "$WIN32_CAPABILITIES_PATH" \
+            --win32-build-record "$WIN32_BUILD_RECORD_PATH" \
+            --wine-bin "$WINE_BIN" \
+            --trials 3 \
+            --calls-per-phase 64 \
+            --out /tmp/lifetime_eval_report.json
+          LIFETIME_STATUS=$?
+          set -e
+          if [ -f /tmp/lifetime_eval_report.json ]; then
+            node -e '
+              const fs = require("fs");
+              const r = JSON.parse(fs.readFileSync("/tmp/lifetime_eval_report.json", "utf8"));
+              const compact = {
+                schemaVersion: r.schemaVersion,
+                kind: r.kind,
+                timestamp: r.timestamp,
+                chromeVersion: r.chromeVersion,
+                lifetimeExeSha256: r.lifetimeExeSha256,
+                win32WasmSha256: r.win32WasmSha256,
+                allPassed: r.allPassed,
+                oracles: r.oracles,
+                scenarios: {
+                  unmap_remap: {
+                    status: r.scenarios.unmap_remap.status,
+                    reasons: r.scenarios.unmap_remap.reasons,
+                    trials: r.scenarios.unmap_remap.trials.map(t => ({
+                      trialId: t.trialId,
+                      status: t.status,
+                      reasons: t.reasons,
+                      coreInstanceId: t.coreInstanceId,
+                      guestPid: t.guestPid,
+                      sameCoreConfirmed: t.sameCoreConfirmed,
+                      reusedExactVa: t.reusedExactVa,
+                      reusedPcHex: t.reusedPcHex,
+                      identicalPrologueOnRemap: t.identicalPrologueOnRemap,
+                      oracleChecksum: t.oracleChecksum,
+                      actualChecksum: t.actualChecksum,
+                      nonTrapCalls: t.stats?.nonTrapCalls,
+                      unmapInvalidations: t.stats?.unmapInvalidations,
+                      rejectedInvalidBinds: t.stats?.rejectedInvalidBinds,
+                      bindingGeneration: t.stats?.bindingGeneration,
+                      postTeardownRegisteredPcHex: t.stats?.postTeardownRegisteredPcHex,
+                      postTeardownClearReason: t.stats?.postTeardownClearReason,
+                      eventCount: t.stats?.lifetimeEvents?.length ?? 0,
+                    })),
+                  },
+                  prologue_mutate: {
+                    status: r.scenarios.prologue_mutate.status,
+                    reasons: r.scenarios.prologue_mutate.reasons,
+                    trials: r.scenarios.prologue_mutate.trials.map(t => ({
+                      trialId: t.trialId,
+                      status: t.status,
+                      reasons: t.reasons,
+                      coreInstanceId: t.coreInstanceId,
+                      guestPid: t.guestPid,
+                      sameCoreConfirmed: t.sameCoreConfirmed,
+                      reusedPcHex: t.reusedPcHex,
+                      mutationTimestampMs: t.mutationTimestampMs,
+                      prologueBeforeHex: t.prologueBeforeHex,
+                      prologueAfterHex: t.prologueAfterHex,
+                      observedHostAfterHex: t.observedHostAfterHex,
+                      oracleChecksum: t.oracleChecksum,
+                      actualChecksum: t.actualChecksum,
+                      nonTrapCalls: t.stats?.nonTrapCalls,
+                      prologueMismatches: t.stats?.prologueMismatches,
+                      kwemuEntryFallbacks: t.stats?.kwemuEntryFallbacks,
+                      bindingGeneration: t.stats?.bindingGeneration,
+                      postTeardownRegisteredPcHex: t.stats?.postTeardownRegisteredPcHex,
+                      postTeardownClearReason: t.stats?.postTeardownClearReason,
+                      eventCount: t.stats?.lifetimeEvents?.length ?? 0,
+                    })),
+                  },
+                },
+              };
+              fs.writeFileSync("/tmp/lifetime_eval_compact.json", JSON.stringify(compact, null, 2));
+              console.log("=== R008 LIFETIME E2E SUMMARY ===");
+              console.log(JSON.stringify(compact, null, 2));
+            '
+          fi
+          exit "$LIFETIME_STATUS"
+
       - name: Upload Chromium evaluation artifacts (always)
         if: always()
         uses: actions/upload-artifact@v4
@@ -479,6 +584,8 @@ jobs:
             /tmp/browser_eval_compact.json
             /tmp/geom_eval_report.json
             /tmp/geom_eval_compact.json
+            /tmp/lifetime_eval_report.json
+            /tmp/lifetime_eval_compact.json
             /tmp/exec_plan_spec.json
             /tmp/dist_execute_spec/manifest.v1.json
           if-no-files-found: warn

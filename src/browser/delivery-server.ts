@@ -162,6 +162,11 @@ export interface DeliveryServerOptions {
    */
   enableWin32MbtMulDivNonTrap?: boolean;
   /**
+   * Test-only opt-in same-core kwemu_entry PC lifetime & live prologue invalidation test hook
+   * (default OFF). Only active when enableWin32MbtMulDiv && enableWin32MbtMulDivNonTrap are true.
+   */
+  enableWin32MbtLifetimeTest?: boolean;
+  /**
    * Experimental opt-in cold-startup pipeline optimization (default OFF).
    * Parallelizes /win32_capabilities.json + /win32_mbt.wasm fetches and overlaps
    * WebAssembly.compile(process.wasm) with DLL/Win32 asset fetches without relaxing
@@ -561,12 +566,26 @@ function buildBrowserHtml(): string {
         onWin32MbtStats: (stats) => {
           if (!stats || typeof stats !== "object") return;
           win32MbtStats = {
+            coreInstanceId: typeof stats.coreInstanceId === "string" ? stats.coreInstanceId : null,
             dispatchMode: typeof stats.dispatchMode === "string" ? stats.dispatchMode : null,
             observerArmed: typeof stats.observerArmed === "boolean" ? stats.observerArmed : null,
             targetInt3Observed: finiteOrNull(stats.targetInt3Observed),
             unrelatedInt3Observed: finiteOrNull(stats.unrelatedInt3Observed),
             kwemuEntryFallbacks: finiteOrNull(stats.kwemuEntryFallbacks),
             prologueMismatches: finiteOrNull(stats.prologueMismatches),
+            bindingGeneration: finiteOrNull(stats.bindingGeneration),
+            bindingOwnerId: finiteOrNull(stats.bindingOwnerId),
+            mappingVersion: finiteOrNull(stats.mappingVersion),
+            bindingMappingVersion: finiteOrNull(stats.bindingMappingVersion),
+            registeredPcHex: typeof stats.registeredPcHex === "string" ? stats.registeredPcHex : null,
+            unmapInvalidations: finiteOrNull(stats.unmapInvalidations),
+            rejectedInvalidBinds: finiteOrNull(stats.rejectedInvalidBinds),
+            lastClearReason: typeof stats.lastClearReason === "string" ? stats.lastClearReason : null,
+            postTeardownRegisteredPcHex:
+              typeof stats.postTeardownRegisteredPcHex === "string" ? stats.postTeardownRegisteredPcHex : null,
+            postTeardownClearReason:
+              typeof stats.postTeardownClearReason === "string" ? stats.postTeardownClearReason : null,
+            lifetimeEvents: Array.isArray(stats.lifetimeEvents) ? stats.lifetimeEvents : [],
             fixtureMulDivCalls: finiteOrNull(stats.fixtureMulDivCalls),
             internalMulDivCalls: finiteOrNull(stats.internalMulDivCalls),
             attempted: finiteOrNull(stats.attempted),
@@ -596,6 +615,7 @@ function buildBrowserHtml(): string {
         runOptions.win32MbtMulDiv = true;
         runOptions.win32MbtMulDivDirect = Boolean(cfg.enableWin32MbtMulDivDirect);
         runOptions.win32MbtMulDivNonTrap = Boolean(cfg.enableWin32MbtMulDivNonTrap);
+        runOptions.win32MbtLifetimeTest = Boolean(cfg.enableWin32MbtLifetimeTest);
         runOptions.win32MbtModule = win32MbtModule;
       }
 
@@ -1030,6 +1050,11 @@ export async function startDeliveryServer(
           ),
           enableWin32MbtMulDivNonTrap: Boolean(
             options.enableWin32MbtMulDiv && options.enableWin32MbtMulDivNonTrap,
+          ),
+          enableWin32MbtLifetimeTest: Boolean(
+            options.enableWin32MbtMulDiv &&
+              options.enableWin32MbtMulDivNonTrap &&
+              options.enableWin32MbtLifetimeTest,
           ),
           enableStartupOpt: Boolean(options.enableStartupOpt),
           win32WasmSha256,
