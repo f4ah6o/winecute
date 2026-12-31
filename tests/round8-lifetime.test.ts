@@ -40,7 +40,8 @@ function makeEvent(
 
 function makeUnmapOracle(): LifetimeOracleResult {
   const stdout = [
-    "WINECUTE_LIFETIME_START TRIAL_ID=oracle PID=42 SCENARIO=unmap_remap SEED=1337 CALLS=64",
+    "WINECUTE_LIFETIME_START TRIAL_ID=oracle SEED=1337 ITERATIONS=64 BRANCH=a",
+    "LIFETIME_META PID=42 SCENARIO=unmap_remap",
     "LIFETIME_PHASE NAME=owner_a_delegated PC=0x200000 PROLOGUE=4863c14863d2480f CALLS=64 CHECKSUM=0x11111111",
     "LIFETIME_PHASE NAME=unmap_a PC=0x200000 UNMAPPED=1",
     "LIFETIME_PHASE NAME=remap_b_unregistered TARGET_PC=0x200000 ACTUAL_PC=0x200000 REUSED_EXACT_VA=1 PROLOGUE=4863c14863d2480f IDENTICAL_PROLOGUE=1 CALLS=64 CHECKSUM=0x22222222",
@@ -164,7 +165,8 @@ function makeValidUnmapStats(): LifetimeWin32MbtStats {
 
 function makeUnmapStdout(trialId: string, reusedExactVa: 0 | 1 = 1): string {
   return [
-    `WINECUTE_LIFETIME_START TRIAL_ID=${trialId} PID=99 SCENARIO=unmap_remap SEED=1337 CALLS=64`,
+    `WINECUTE_LIFETIME_START TRIAL_ID=${trialId} SEED=1337 ITERATIONS=64 BRANCH=a`,
+    "LIFETIME_META PID=99 SCENARIO=unmap_remap",
     "LIFETIME_PHASE NAME=owner_a_delegated PC=0x200000 PROLOGUE=4863c14863d2480f CALLS=64 CHECKSUM=0x11111111",
     "LIFETIME_PHASE NAME=unmap_a PC=0x200000 UNMAPPED=1",
     `LIFETIME_PHASE NAME=remap_b_unregistered TARGET_PC=0x200000 ACTUAL_PC=0x200000 REUSED_EXACT_VA=${reusedExactVa} PROLOGUE=4863c14863d2480f IDENTICAL_PROLOGUE=1 CALLS=64 CHECKSUM=0x22222222`,
@@ -242,7 +244,8 @@ test("R008 unmap_remap verifier fails closed if coreInstanceId changes mid-run (
 
 test("R008 prologue_mutate verifier passes on valid live patch + immediate clear + no revival + re-register", () => {
   const oracleStdout = [
-    "WINECUTE_LIFETIME_START TRIAL_ID=oracle PID=42 SCENARIO=prologue_mutate SEED=2026 CALLS=64",
+    "WINECUTE_LIFETIME_START TRIAL_ID=oracle SEED=2026 ITERATIONS=64 BRANCH=b",
+    "LIFETIME_META PID=42 SCENARIO=prologue_mutate",
     "LIFETIME_PHASE NAME=prologue_v1_delegated PC=0x300000 PROLOGUE=4863c14863d2480f CALLS=64 CHECKSUM=0x10101010",
     "LIFETIME_PHASE NAME=live_prologue_mutated PC=0x300000 BEFORE_HEX=4863c14863d2480f AFTER_HEX=90904863c14863d2",
     "LIFETIME_PHASE NAME=mismatch_trigger_call PC=0x300000 CALLS=1 CHECKSUM=0x20202020",
@@ -398,6 +401,6 @@ test("R007 README Section 5 uses real winecute CLI commands without broken flags
   const sec5 = md.slice(sec5Idx);
   assert.ok(!sec5.includes("winecute spec "), "Found nonexistent `winecute spec` subcommand");
   assert.ok(!sec5.includes("--execute-assets"), "Found nonexistent `--execute-assets` flag");
-  assert.ok(sec5.includes("./bin/winecute inspect fixtures/geom/geom.exe"));
+  assert.ok(sec5.includes("./bin/winecute browser-eval"));
   assert.ok(sec5.includes("./bin/winecute geom-eval"));
 });

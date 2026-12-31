@@ -153,7 +153,7 @@ export function parseLifetimePhases(stdout: string): {
   let pid: string | null = null;
   const phases: Record<string, ParsedLifetimePhase> = {};
   for (const line of lines) {
-    if (line.startsWith(LIFETIME_START_MARKER_PREFIX)) {
+    if (line.startsWith(LIFETIME_START_MARKER_PREFIX) || line.startsWith("LIFETIME_META ")) {
       const m = line.match(/\bPID=(\d+)\b/);
       if (m) pid = m[1]!;
     } else if (line.startsWith("LIFETIME_PHASE ")) {

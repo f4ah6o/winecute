@@ -157,8 +157,9 @@ static int run_unmap_remap(const char *trial_id, uint32_t seed, int calls_per_ph
     char cmd[256];
     char hex_a[17], hex_b[17], hex_c[17];
 
-    printf("WINECUTE_LIFETIME_START TRIAL_ID=%s PID=%lu SCENARIO=unmap_remap SEED=%u CALLS=%d\n",
-           trial_id, (unsigned long)pid, seed, calls_per_phase);
+    printf("WINECUTE_LIFETIME_START TRIAL_ID=%s SEED=%u ITERATIONS=%d BRANCH=a\n",
+           trial_id, seed, calls_per_phase);
+    printf("LIFETIME_META PID=%lu SCENARIO=unmap_remap\n", (unsigned long)pid);
     fflush(stdout);
 
     /* Phase 0: Invalid / non-executable PC registration attempts must be safely rejected */
@@ -320,8 +321,9 @@ static int run_prologue_mutate(const char *trial_id, uint32_t seed, int calls_pe
     char cmd[256];
     char before_hex[17], after_hex[17];
 
-    printf("WINECUTE_LIFETIME_START TRIAL_ID=%s PID=%lu SCENARIO=prologue_mutate SEED=%u CALLS=%d\n",
-           trial_id, (unsigned long)pid, seed, calls_per_phase);
+    printf("WINECUTE_LIFETIME_START TRIAL_ID=%s SEED=%u ITERATIONS=%d BRANCH=b\n",
+           trial_id, seed, calls_per_phase);
+    printf("LIFETIME_META PID=%lu SCENARIO=prologue_mutate\n", (unsigned long)pid);
     fflush(stdout);
 
     /* Opt-in test-only single RWX page for in-place live prologue mutation (no global W^X change) */
