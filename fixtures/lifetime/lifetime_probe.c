@@ -55,7 +55,7 @@ typedef int32_t (__stdcall *muldiv_fn_t)(int32_t a, int32_t b, int32_t c);
  *   c3              ret
  * 8-byte prologue: 4863c14863d2480f
  */
-static const uint8_t STUB_A[25] = {
+static const uint8_t STUB_A[28] = {
     0x48, 0x63, 0xc1,
     0x48, 0x63, 0xd2,
     0x48, 0x0f, 0xaf, 0xc2,
