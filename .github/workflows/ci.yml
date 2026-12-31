@@ -62,33 +62,28 @@ jobs:
 
       - name: Inspect pinned disjukr/execute memory/unmap/protect hooks (temporary R008 analysis)
         run: |
-          git clone https://github.com/disjukr/execute.git /tmp/exec-inspect
+          git clone --depth 1 https://github.com/disjukr/execute.git /tmp/exec-inspect || git clone https://github.com/disjukr/execute.git /tmp/exec-inspect
+          git -C /tmp/exec-inspect fetch --depth 1 origin ec784aa5e7c993f341788901a544722d76882db2 || true
           git -C /tmp/exec-inspect checkout ec784aa5e7c993f341788901a544722d76882db2
-          echo "=== core.c EXPORTs and unmap/free/protect ==="
-          grep -n -E 'EXPORT\(|unmap|Unmap|FreeVirtual|ProtectVirtual|AllocateVirtual|release|free_pages|invalidate|pulmu_invalidate' /tmp/exec-inspect/lib/process/core.c | head -n 160
-          echo "=== core.c lines around unmap/protect/free implementations ==="
+          echo "=== core.c:465-510 ==="
+          nl -ba /tmp/exec-inspect/lib/process/core.c | sed -n '465,510p'
+          echo "=== grep invalidate_pages / mapping_version / unmap_guest_section / VM_FREE / VM_PROTECT ==="
+          grep -rn -E 'invalidate_pages|mapping_version|unmap_guest_section|VM_FREE|VM_PROTECT|VM_ALLOC' /tmp/exec-inspect/lib/process/ | head -n 120
+          echo "=== core.c unmap_guest_section ==="
           node -e '
             const fs = require("fs");
             const lines = fs.readFileSync("/tmp/exec-inspect/lib/process/core.c", "utf8").split("\n");
-            const hits = [];
             for (let i = 0; i < lines.length; i++) {
-              if (/EXPORT\("(unmap|protect|alloc|free|map|release|clear|write|patch)/i.test(lines[i]) ||
-                  /(NtUnmapViewOfSection|NtFreeVirtualMemory|NtProtectVirtualMemory|NtAllocateVirtualMemory|unmap_pages|unmap_region|set_protection|invalidate_code)/.test(lines[i])) {
-                hits.push(i);
-              }
-            }
-            const shown = new Set();
-            for (const h of hits.slice(0, 35)) {
-              const s = Math.max(0, h - 3);
-              const e = Math.min(lines.length - 1, h + 28);
-              console.log(`--- core.c:${s+1}-${e+1} ---`);
-              for (let j = s; j <= e; j++) {
-                if (!shown.has(j)) { shown.add(j); console.log(`${j+1}: ${lines[j]}`); }
+              if (/^static .*unmap_guest_section/.test(lines[i]) || /mapping_version/.test(lines[i])) {
+                console.log(`--- core.c:${i+1} ---`);
+                for (let j = Math.max(0, i-2); j <= Math.min(lines.length-1, i+25); j++) console.log(`${j+1}: ${lines[j]}`);
               }
             }
           '
-          echo "=== run.js unmap/protect/dll/free/load ==="
-          grep -n -E 'unmap|Unmap|FreeLibrary|LdrUnload|Protect|VirtualFree|VirtualAlloc|mapImage|unload|EXPORT|core\.' /tmp/exec-inspect/lib/browser/run.js | head -n 120
+          echo "=== run.js:5030-5055 and 5205-5240 ==="
+          nl -ba /tmp/exec-inspect/lib/browser/run.js | sed -n '5030,5055p;5205,5240p'
+          echo "=== 0044-amd64-builtin-leaves.patch ==="
+          cat /tmp/exec-inspect/lib/kwemu/patches/0044-amd64-builtin-leaves.patch | head -n 120
 
       - name: Run unit, negative, and regression tests
         env:
