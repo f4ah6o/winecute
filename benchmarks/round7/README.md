@@ -94,10 +94,53 @@
 
 ## 5. 再現コマンド
 
+`package.json` には `test` スクリプトのみ定義されているため、TypeScript 型検査は CI（`.github/workflows/ci.yml`）と同じ `tsc -p tsconfig.json` を使用し、CLI は `./bin/winecute` を直接実行します。
+
 ```bash
-npm run typecheck
+# 1. TypeScript 厳格型検査（.github/workflows/ci.yml 準拠）
+npm ci
+mkdir -p /tmp/ts-check
+npm --prefix /tmp/ts-check install --no-save typescript@5.7.3 @types/node@22.10.5
+/tmp/ts-check/node_modules/.bin/tsc -p tsconfig.json --typeRoots /tmp/ts-check/node_modules/@types
+
+# 2. ユニット・負例・回帰テスト（Wasm 契約テストを含める場合は環境変数を指定）
+WINECUTE_TEST_WIN32_WASM="$WIN32_WASM_PATH" \
+WINECUTE_TEST_WIN32_CAPABILITIES="$WIN32_CAPABILITIES_PATH" \
 npm test
-x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -o fixtures/geom/geom.exe fixtures/geom/geom.c
-npx tsx src/cli.ts browser-eval --execute-dir /path/to/execute --unmodified-execute-dir /path/to/execute-unmodified --probe-exe fixtures/probe/probe.exe --trials-cold 10 --trials-warm 10 --diag-sweep
-npx tsx src/cli.ts geom-eval --execute-dir /path/to/execute --geom-exe fixtures/geom/geom.exe --trials-cold 5 --trials-warm 5
+
+# 3. 第二 PE fixture (geom.exe) のビルド
+x86_64-w64-mingw32-gcc -O2 -Wall -Wextra fixtures/geom/geom.c -o fixtures/geom/geom.exe -lkernel32
+
+# 4. probe.exe 統合ブラウザ評価（A0-J + 19 負例 + 均衡化 N-sweep 診断）
+./bin/winecute browser-eval \
+  --execute-out /tmp/execute-out \
+  --unmodified-execute-out /tmp/execute-out-unmodified \
+  --pe fixtures/probe/probe.exe \
+  --helper-dll fixtures/probe/probe_helper.dll \
+  --branch-b-dll fixtures/probe/probe_branch_b.dll \
+  --fault-pe fixtures/probe/probe_fault.exe \
+  --postcommit-fault-pe fixtures/probe/probe_postcommit_fault.exe \
+  --dist-spec /tmp/dist_execute_spec \
+  --plan /tmp/exec_plan_spec.json \
+  --win32-wasm "$WIN32_WASM_PATH" \
+  --win32-capabilities "$WIN32_CAPABILITIES_PATH" \
+  --win32-build-record "$WIN32_BUILD_RECORD_PATH" \
+  --wine-bin "$WINE_BIN" \
+  --trials-cold 10 \
+  --trials-warm 10 \
+  --run-diagnostics \
+  --out /tmp/browser_eval_report.json
+
+# 5. geom.exe 評価（low/high cold 5 + warm 5 + 4 回帰・負例テスト）
+./bin/winecute geom-eval \
+  --execute-out /tmp/execute-out \
+  --pe fixtures/geom/geom.exe \
+  --dist-spec /tmp/dist_geom_spec \
+  --win32-wasm "$WIN32_WASM_PATH" \
+  --win32-capabilities "$WIN32_CAPABILITIES_PATH" \
+  --win32-build-record "$WIN32_BUILD_RECORD_PATH" \
+  --wine-bin "$WINE_BIN" \
+  --trials-cold 5 \
+  --trials-warm 5 \
+  --out /tmp/geom_eval_report.json
 ```
